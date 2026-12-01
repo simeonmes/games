@@ -64,7 +64,9 @@
     pingTimer: 0,
     adminKey: sload('chat-admin'),
     lastPid: null,
-    lastTs: 0
+    lastTs: 0,
+    images: true,
+    uploading: false
   };
   const saveRooms = () => save('chat-rooms', S.rooms);
   const isMod = () => S.me && (S.me.role === 'admin' || S.me.role === 'owner');
@@ -206,6 +208,7 @@
         S.me = m.me;
         S.users = new Map(m.users.map(u => [u.pid, u]));
         S.slow = m.slow; S.locked = m.locked; S.muted = m.muted || 0;
+        S.images = m.images !== false;
         if (m.room !== 'public') rememberRoom(m.room, m.me.role === 'owner');
         hideBanner();
         setStatus('Connected', 'ok');
@@ -274,6 +277,7 @@
       dup: () => "You've already said that. Try something new.",
       filter: () => 'That message was blocked by the filter.',
       link: () => "Links aren't allowed in chat.",
+      reported: () => 'Thanks. The mods can see your report.',
       muted: () => m.auto
         ? `Whoa, that's a lot of messages. You're muted until ${fmtTime(m.until)}.`
         : `You're muted until ${fmtTime(m.until)}.`
@@ -385,6 +389,8 @@
 
     if (m.kind === 'sticker') {
       row.append(stickerEl(m.body));
+    } else if (m.kind === 'image') {
+      row.append(imageEl(m.body));
     } else {
       const t = el('div', 'text');
       const { frag, mentioned } = textWithMentions(m.body);
@@ -393,16 +399,25 @@
       row.append(t);
     }
 
-    if (isMod() && S.me.pid !== m.pid) {
+    if (S.me && S.me.pid !== m.pid) {
       const acts = el('div', 'acts');
-      const del = el('button', '', '🗑');
-      del.title = 'Delete message';
-      del.addEventListener('click', () => send({ t: 'del', id: m.id }));
-      const more = el('button', '', '⋯');
-      more.title = 'Mod actions';
-      more.addEventListener('click', e => openUserMenu(e.currentTarget, { pid: m.pid, name: m.name, role: m.role }));
-      acts.append(del, more);
-      row.append(acts);
+      if (isMod()) {
+        const del = el('button', '', '🗑');
+        del.title = 'Delete message';
+        del.addEventListener('click', () => send({ t: 'del', id: m.id }));
+        const more = el('button', '', '⋯');
+        more.title = 'Mod actions';
+        more.addEventListener('click', e => openUserMenu(e.currentTarget, { pid: m.pid, name: m.name, role: m.role }));
+        acts.append(del, more);
+      } else if (m.role !== 'admin') {
+        const rep = el('button', '', '⚑ Report');
+        rep.title = 'Report this message to the mods';
+        rep.addEventListener('click', () => {
+          if (confirm(`Report this message from ${m.name}? Messages reported by 3 people are removed.`)) send({ t: 'report', id: m.id });
+        });
+        acts.append(rep);
+      }
+      if (acts.children.length) row.append(acts);
     }
     log.append(row);
   }
@@ -428,6 +443,141 @@
     d.append(el('span', 'e', s.e), el('span', 'l', s.label));
     return d;
   }
+
+  const imgUrl = (room, id) => `${HTTP_BASE}/chat/img/${room}/${id}`;
+
+  function imageEl(id) {
+    const b = el('button', 'imgmsg');
+    b.type = 'button';
+    b.title = 'Click to view full size';
+    const img = new Image();
+    img.alt = 'Image';
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.src = imgUrl(S.room, id);
+    // Images arrive after the text, so keep the chat pinned to the bottom while they load.
+    const stick = nearBottom();
+    img.addEventListener('load', () => { if (stick || nearBottom()) scrollDown(); });
+    img.addEventListener('error', () => {
+      b.replaceChildren(document.createTextNode('Image removed'));
+      b.className = 'imgmsg gone';
+      b.disabled = true;
+    });
+    b.append(img);
+    b.addEventListener('click', () => {
+      if (b.disabled) return;
+      $('lightImg').src = img.src;
+      $('lightbox').hidden = false;
+    });
+    return b;
+  }
+
+  // ---------- sending images ----------
+  const IMG_TYPES = /^image\/(png|jpeg|gif|webp)$/;
+  const GIF_MAX = 1024 * 1024;
+  const STILL_MAX = 450 * 1024;
+
+  // Photos are shrunk to at most 1280px and re-saved as WebP so they upload fast and stay
+  // small. GIFs are sent as they are, so animations keep working, but must be under 1 MB.
+  async function prepareImage(file) {
+    if (!IMG_TYPES.test(file.type)) throw new Error('type');
+    if (file.type === 'image/gif') {
+      if (file.size > GIF_MAX) throw new Error('gifbig');
+      return file;
+    }
+    const bmp = await createImageBitmap(file);
+    let scale = Math.min(1, 1280 / Math.max(bmp.width, bmp.height));
+    for (let tries = 0; tries < 6; tries++) {
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(bmp.width * scale));
+      c.height = Math.max(1, Math.round(bmp.height * scale));
+      c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+      for (const q of [0.85, 0.72, 0.6]) {
+        const blob = await new Promise(r => c.toBlob(r, 'image/webp', q));
+        if (blob && blob.size <= STILL_MAX) return blob;
+      }
+      scale *= 0.75;
+    }
+    throw new Error('big');
+  }
+
+  async function sendImage(file) {
+    if (!file) return;
+    if (!S.images) return notice('Images are turned off right now.');
+    if (S.uploading) return notice('Hang on, still sending your last image.');
+    if (!S.ws || S.ws.readyState !== 1 || !S.me) return notice("You're not connected right now.");
+    if (S.muted > Date.now()) return notice(`You're muted until ${fmtTime(S.muted)}.`);
+    S.uploading = true;
+    updateComposer();
+    notice('Sending image…');
+    const errors = {
+      type: 'Only JPG, PNG, GIF or WebP images can be sent.',
+      gifbig: 'GIFs need to be under 1 MB.',
+      big: "That image is too big, even after shrinking it.",
+      slow: w => `You can send another image in ${Math.ceil((w || 1000) / 1000)}s.`,
+      muted: () => `You're muted until ${fmtTime(S.muted)}.`,
+      off: 'Images are turned off right now.',
+      offline: "You're not connected right now. Try again in a second.",
+      banned: "You've been banned from chat.",
+      closed: 'Chat is closed right now.',
+      noroom: "This room doesn't exist anymore."
+    };
+    try {
+      const blob = await prepareImage(file);
+      const res = await fetch(`${HTTP_BASE}/chat/img?room=${encodeURIComponent(S.room)}&uid=${uid}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain' },
+        body: blob
+      });
+      let data = {};
+      try { data = await res.json(); } catch (e) {}
+      if (data.ok) {
+        $('notice').hidden = true;
+      } else {
+        if (data.error === 'muted') S.muted = data.until;
+        if (data.error === 'off') S.images = false;
+        const e = errors[data.error];
+        notice(typeof e === 'function' ? e(data.wait) : e || "Couldn't send that image. Try again.");
+      }
+    } catch (err) {
+      const e = errors[err.message];
+      notice(typeof e === 'string' ? e : err.message === 'Failed to fetch' ? "Couldn't reach the chat server." : "Couldn't read that image. Try a different one.");
+    }
+    S.uploading = false;
+    updateComposer();
+  }
+
+  $('imgBtn').addEventListener('click', () => $('imgFile').click());
+  $('imgFile').addEventListener('change', e => {
+    const f = e.target.files[0];
+    e.target.value = '';
+    sendImage(f);
+  });
+  // Paste an image (for example a screenshot) straight into the message box.
+  $('input').addEventListener('paste', e => {
+    const item = [...(e.clipboardData ? e.clipboardData.items : [])].find(i => i.kind === 'file' && i.type.startsWith('image/'));
+    if (!item) return;
+    e.preventDefault();
+    sendImage(item.getAsFile());
+  });
+  // Drag an image onto the chat.
+  let dragDepth = 0;
+  const hasFile = e => [...(e.dataTransfer ? e.dataTransfer.types : [])].includes('Files');
+  $('main').addEventListener('dragenter', e => { if (!hasFile(e)) return; e.preventDefault(); dragDepth++; if (S.images && S.me) $('dropZone').hidden = false; });
+  $('main').addEventListener('dragover', e => { if (hasFile(e)) e.preventDefault(); });
+  $('main').addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth = 0; $('dropZone').hidden = true; } });
+  $('main').addEventListener('drop', e => {
+    if (!hasFile(e)) return;
+    e.preventDefault();
+    dragDepth = 0;
+    $('dropZone').hidden = true;
+    sendImage([...e.dataTransfer.files].find(f => f.type.startsWith('image/')) || e.dataTransfer.files[0]);
+  });
+
+  // Full-size viewer
+  const closeLightbox = () => { $('lightbox').hidden = true; $('lightImg').removeAttribute('src'); };
+  $('lightbox').addEventListener('click', closeLightbox);
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('lightbox').hidden) closeLightbox(); });
 
   // ---------- header / users ----------
   function renderHead() {
@@ -535,6 +685,9 @@
     const connected = !!(S.ws && S.ws.readyState === 1 && S.me);
     const now = Date.now();
     clearTimeout(slowTimer);
+    $('imgBtn').hidden = !S.images;
+    $('imgBtn').disabled = !connected || S.uploading || S.muted > now;
+    $('imgBtn').classList.toggle('uploading', S.uploading);
     if (S.muted > now) {
       input.disabled = btn.disabled = $('stickerBtn').disabled = true;
       input.placeholder = `You're muted until ${fmtTime(S.muted)}`;
@@ -784,6 +937,50 @@
       if (st.enabled && !confirm('Turn off chat for everyone? All rooms disconnect until you turn it back on.')) return;
       refreshMod('enable', { on: !st.enabled });
     };
+
+    $('modImgState').textContent = st.images ? 'on' : 'off';
+    const itog = $('modImgToggle');
+    itog.textContent = st.images ? 'Turn images off' : 'Turn images on';
+    itog.onclick = () => refreshMod('images', { on: !st.images });
+
+    const reps = $('modReports');
+    reps.replaceChildren();
+    $('modReportCount').textContent = `· ${st.reports.length}`;
+    if (!st.reports.length) {
+      const tr = el('tr', 'none'); const td = el('td', '', 'Nothing reported.'); td.colSpan = 5; tr.append(td); reps.append(tr);
+    }
+    for (const r of st.reports) {
+      const tr = el('tr');
+      const what = el('td', 'rtext');
+      if (r.kind === 'image') {
+        const a = el('a');
+        a.href = imgUrl(r.room, r.body);
+        a.target = '_blank';
+        a.rel = 'noopener';
+        const im = new Image();
+        im.className = 'thumb';
+        im.alt = 'Reported image';
+        im.src = a.href;
+        a.append(im);
+        what.append(a);
+      } else if (r.kind === 'sticker') {
+        what.textContent = `[sticker: ${r.body}]`;
+      } else {
+        what.textContent = r.body;
+      }
+      tr.append(el('td', '', r.name || '?'), what, el('td', r.room === 'public' ? '' : 'code', r.room === 'public' ? 'Public' : r.room), el('td', '', String(r.n)));
+      const td = el('td');
+      const open = el('button', 'btn ghost', 'Open');
+      open.addEventListener('click', () => { $('modDlg').close(); go(r.room); });
+      const del = el('button', 'btn danger', 'Delete');
+      del.addEventListener('click', () => refreshMod('delmsg', { room: r.room, id: r.id }));
+      const ok = el('button', 'btn ghost', 'Dismiss');
+      ok.title = "It's fine; remove the report";
+      ok.addEventListener('click', () => refreshMod('dismiss', { room: r.room, id: r.id }));
+      td.append(open, del, ok);
+      tr.append(td);
+      reps.append(tr);
+    }
 
     const rooms = $('modRooms');
     rooms.replaceChildren();

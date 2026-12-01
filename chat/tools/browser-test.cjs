@@ -21,7 +21,7 @@ const ok = (c, label) => { assert.ok(c, label); n++; console.log('  ✓', label)
     await ctx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: 'http://127.0.0.1:8080' });
     const p = await ctx.newPage();
     p.on('pageerror', e => errors.push(`${who}: ${e.message}`));
-    p.on('console', m => { if (m.type() === 'error' && !/favicon|games-live|YOUR-SUBDOMAIN|status of 403/.test(m.text())) errors.push(`${who}: ${m.text()}`); });
+    p.on('console', m => { if (m.type() === 'error' && !/favicon|games-live|YOUR-SUBDOMAIN|status of (403|429)/.test(m.text())) errors.push(`${who}: ${m.text()}`); });
     await p.goto(url);
     return p;
   };
@@ -32,6 +32,9 @@ const ok = (c, label) => { assert.ok(c, label); n++; console.log('  ✓', label)
     await p.waitForFunction(() => document.getElementById('status').textContent === 'Connected');
   };
   const say = async (p, text) => { await p.fill('#input', text); await p.press('#input', 'Enter'); await wait(1700); };
+
+  // Start from an empty public room (the server test leaves messages behind).
+  await fetch('http://127.0.0.1:8787/chat/admin', { method: 'POST', headers: { Origin: 'http://127.0.0.1:8080' }, body: JSON.stringify({ key: 'test-admin-key-123', action: 'clear', code: 'public' }) });
 
   const ana = await open('Ana');
   ok(await ana.isVisible('#rules'), 'first visit shows the rules and a name box');
@@ -64,6 +67,61 @@ const ok = (c, label) => { assert.ok(c, label); n++; console.log('  ✓', label)
   await ana.press('#input', 'Enter');
   await ben.waitForFunction(() => [...document.querySelectorAll('.msg .text')].some(e => e.textContent.includes('<b>bold</b>')));
   ok(!(await ben.$('.msg .text b')) && !(await ben.$('.msg .text img')), 'HTML in messages shows as plain text');
+  // Images: a big noisy photo through the button (gets shrunk), and a drag-and-drop from Ben.
+  const bigPng = Buffer.from(await ana.evaluate(() => {
+    const c = document.createElement('canvas');
+    c.width = 2400; c.height = 1600;
+    const g = c.getContext('2d');
+    const grad = g.createLinearGradient(0, 0, 2400, 1600);
+    grad.addColorStop(0, '#ff8a3c'); grad.addColorStop(1, '#3a6fe0');
+    g.fillStyle = grad; g.fillRect(0, 0, 2400, 1600);
+    for (let i = 0; i < 4000; i++) { g.fillStyle = `hsl(${i % 360},70%,60%)`; g.fillRect(Math.random() * 2400, Math.random() * 1600, 18, 18); }
+    return c.toDataURL('image/png').split(',')[1];
+  }), 'base64');
+  ok(bigPng.length > 450 * 1024, `test photo is big (${Math.round(bigPng.length / 1024)} KB)`);
+  await ana.setInputFiles('#imgFile', { name: 'photo.png', mimeType: 'image/png', buffer: bigPng });
+  await ben.waitForFunction(() => { const i = document.querySelector('.imgmsg img'); return i && i.complete && i.naturalWidth > 0; }, null, { timeout: 15000 });
+  const dims = await ben.evaluate(() => { const i = document.querySelector('.imgmsg img'); return { w: i.naturalWidth, h: i.naturalHeight, src: i.src }; });
+  ok(dims.w === 1280 && dims.h === 853, `Ben sees Ana's photo, shrunk to ${dims.w}×${dims.h}`);
+  const size = (await (await fetch(dims.src)).arrayBuffer()).byteLength;
+  ok(size <= 450 * 1024, `it was sent as a small file (${Math.round(size / 1024)} KB)`);
+
+  await ben.evaluate(async () => {
+    const c = document.createElement('canvas'); c.width = 300; c.height = 200;
+    const g = c.getContext('2d'); g.fillStyle = '#2a9d63'; g.fillRect(0, 0, 300, 200);
+    g.fillStyle = '#fff'; g.font = 'bold 60px sans-serif'; g.fillText('DROP', 70, 120);
+    const blob = await new Promise(r => c.toBlob(r, 'image/png'));
+    const dt = new DataTransfer();
+    dt.items.add(new File([blob], 'drop.png', { type: 'image/png' }));
+    const main = document.getElementById('main');
+    main.dispatchEvent(new DragEvent('dragenter', { dataTransfer: dt, bubbles: true, cancelable: true }));
+    main.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
+  });
+  await ana.waitForFunction(() => document.querySelectorAll('.imgmsg img').length >= 2 && [...document.querySelectorAll('.imgmsg img')].every(i => i.complete && i.naturalWidth > 0), null, { timeout: 15000 });
+  ok(true, 'Ben drags an image onto the chat and Ana sees it');
+
+  await ana.setInputFiles('#imgFile', { name: 'again.png', mimeType: 'image/png', buffer: bigPng });
+  await ana.waitForFunction(() => /another image in \d+s/.test(document.getElementById('notice').textContent));
+  ok(true, 'sending images too fast shows a wait message');
+  await ana.setInputFiles('#imgFile', { name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('hi') });
+  await ana.waitForFunction(() => document.getElementById('notice').textContent.includes('JPG, PNG, GIF or WebP'));
+  ok(true, 'non-image files are refused with a clear message');
+
+  await ben.click('.imgmsg');
+  await ben.waitForSelector('#lightbox:not([hidden])');
+  ok(true, 'clicking an image opens it full size');
+  await ben.screenshot({ path: path.join(OUT, '1b-lightbox.png') });
+  await ben.keyboard.press('Escape');
+  await ben.waitForSelector('#lightbox', { state: 'hidden' });
+  ok(true, 'Escape closes it');
+
+  const anaImgRow = '.msg:has(.imgmsg):not(.mine)';
+  await ana.hover(anaImgRow);
+  ana.once('dialog', d => d.accept());
+  await ana.click(`${anaImgRow} .acts button:has-text("Report")`);
+  await ana.waitForFunction(() => document.getElementById('notice').textContent.includes('report'));
+  ok(true, "Ana reports Ben's image with the Report button");
+
   await ana.screenshot({ path: path.join(OUT, '1-public.png') });
 
   // Private room
@@ -118,6 +176,9 @@ const ok = (c, label) => { assert.ok(c, label); n++; console.log('  ✓', label)
   await mod.waitForSelector('#modPanel:not([hidden])');
   await mod.waitForFunction(c => document.getElementById('modRooms').textContent.includes(c), code);
   ok(true, 'mod panel lists the private room');
+  await mod.waitForSelector('#modReports img.thumb');
+  ok(await mod.evaluate(() => { const i = document.querySelector('#modReports img.thumb'); return i.complete && i.naturalWidth > 0; }), 'reported image shows as a thumbnail in Mod tools');
+  ok(/Images are on/.test(await mod.textContent('#modPanel')), 'Mod tools has the images switch');
   await mod.screenshot({ path: path.join(OUT, '4-mod-panel.png') });
   await mod.click(`#modRooms tr:has-text("${code}") >> text=Open`);
   await mod.waitForFunction(c => document.getElementById('roomTitle').textContent.includes(c) && document.getElementById('status').textContent === 'Connected', code);

@@ -48,6 +48,17 @@ The Action redeploys by itself whenever `counter/` changes on `main`.
 - **Automatic rules:** the filter blocks swearing, slurs and links; one message every 1.5 s;
   300 characters max; sending the same thing 3 times in a row is blocked; more than 8 messages
   in 15 s mutes you for 2 minutes. Empty private rooms delete themselves after 24 hours.
+- **Images:** anyone can send JPG, PNG, GIF or WebP images in any room, and they show up
+  instantly. Use the 🖼️ button, paste a screenshot, or drag a file onto the chat. Photos are
+  shrunk to 1280px in the browser first. GIFs are sent as-is and must be under 1 MB. One image
+  every 15 s per person, and each room keeps its last 30 images. Images are stored in the
+  room's Durable Object and deleted along with their message.
+- **Reports:** anyone can report a message (⚑ Report on hover). Reports show up in Mod tools
+  with a thumbnail for images. Once 3 different people report the same message, it's removed
+  automatically. In Mod tools you can turn images off for everyone; that stops new uploads.
+- **If you ever see an image of a child being sexually abused:** don't just delete it. Report
+  it to the NCMEC CyberTipline (https://report.cybertip.org/), which US law expects from anyone
+  hosting user uploads, and then delete it. Don't download or forward it.
 - **Stickers** are in `chat/js/stickers.js`. The server only accepts ids listed in `STICKERS`
   in `chat.js`, so add new ones to both.
 - Changing `CHAT_ADMIN_KEY` is fine; just enter the new one in Mod tools.
@@ -65,5 +76,6 @@ on localhost). `chat/tools/` has automated tests for both the server and the pag
 ## Limits
 
 The free Cloudflare plan allows 100,000 requests a day, shared by the counter and the chat.
-Each page view is about 2 requests. Chat messages count much less than page views, because
+Each page view is about 2 requests, and each image someone loads is 1 (browsers cache them
+after that). Chat messages count much less than page views, because
 messages over an open connection are billed at a fraction of a request. Days are in UTC.

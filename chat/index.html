@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#070a16">
 <title>Chat</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>💬</text></svg>">
-<link rel="stylesheet" href="style.css?v=1">
+<link rel="stylesheet" href="style.css?v=2">
 </head>
 <body>
 <div id="app">
@@ -71,12 +71,15 @@
     <button id="newMsgs" hidden>New messages ↓</button>
 
     <div id="notice" role="status" hidden></div>
+    <div id="dropZone" hidden><div>Drop an image to send it</div></div>
 
     <form id="composer" autocomplete="off">
       <div class="menu-wrap">
         <button type="button" id="stickerBtn" class="icon-btn" title="Stickers" aria-haspopup="true">😀</button>
         <div id="stickers" class="menu sticker-grid" hidden></div>
       </div>
+      <button type="button" id="imgBtn" class="icon-btn" title="Send an image (you can also paste or drag one in)">🖼️</button>
+      <input type="file" id="imgFile" accept="image/png,image/jpeg,image/gif,image/webp" hidden>
       <input id="input" maxlength="300" placeholder="Message the public chat" aria-label="Message">
       <span id="count"></span>
       <button id="sendBtn" class="btn">Send</button>
@@ -90,6 +93,10 @@
 </div>
 
 <div id="userMenu" class="menu floating" hidden></div>
+<div id="lightbox" hidden>
+  <img id="lightImg" alt="">
+  <button id="lightClose" class="btn ghost" aria-label="Close">Close ✕</button>
+</div>
 <div id="toast" hidden></div>
 
 <dialog id="nameDlg">
@@ -150,12 +157,21 @@
         <button id="modToggle" class="btn"></button>
       </div>
       <div class="mod-row">
+        <div><b>Images are <span id="modImgState">on</span></b><div class="sub">Turning them off stops new uploads. Images already posted stay until deleted.</div></div>
+        <button id="modImgToggle" class="btn ghost"></button>
+      </div>
+      <div class="mod-row">
         <div><b>Public room</b></div>
         <div>
           <button class="btn ghost" data-open="public">Open</button>
           <button class="btn ghost" data-clear="public">Clear messages</button>
         </div>
       </div>
+    </section>
+    <section class="mod-sec">
+      <h3>Reported messages <span id="modReportCount" class="sub"></span></h3>
+      <div class="sub" style="margin-bottom:8px">Messages are removed automatically once 3 different people report them.</div>
+      <table class="mod-table"><thead><tr><th>From</th><th>Message</th><th>Room</th><th>Reports</th><th></th></tr></thead><tbody id="modReports"></tbody></table>
     </section>
     <section class="mod-sec">
       <h3>Private rooms <span id="modRoomCount" class="sub"></span></h3>
@@ -170,7 +186,7 @@
 </dialog>
 
 <script src="js/stickers.js?v=1"></script>
-<script src="js/chat.js?v=1"></script>
+<script src="js/chat.js?v=2"></script>
 <script src="../site.js" async></script>
 </body>
 </html>

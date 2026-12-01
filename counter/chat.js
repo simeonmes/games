@@ -4,6 +4,8 @@
 //   GET  /chat/ws?room=public|CODE&uid=…&name=…[&admin=KEY]   WebSocket into a room
 //   POST /chat/create   {"uid": …}                              Makes a private room → {"code": …}
 //   POST /chat/admin    {"key": …, "action": …}                 Mod panel (needs CHAT_ADMIN_KEY)
+//   POST /chat/img?room=…&uid=…   (image bytes)                    Posts an image to a room you're in
+//   GET  /chat/img/ROOM/ID                                         An image
 //
 // ChatHub (one object) keeps the room list, bans and the on/off switch.
 // ChatRoom (one object per room) keeps that room's last messages and its live connections.
@@ -30,6 +32,11 @@ const NET_CREATES_PER_HOUR = 40;     // per network (a whole school shares one)
 const MAX_OWNED = 3;                 // open rooms per person
 const MAX_ROOMS = 300;
 const KICK_MIN = 10;                 // a kick keeps someone out of that room this long
+const IMG_MAX = 1024 * 1024;         // bytes per image (the page shrinks photos well below this)
+const IMG_KEEP = 30;                 // images kept per room; older ones are deleted
+const IMG_GAP_MS = 15000;            // one image every 15 s per person
+const REPORT_HIDE = 3;               // reports from 3 different people remove a message
+const REPORTS_PER_MIN = 10;
 const SLOW_STEPS = [0, 5, 10, 30, 60];
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O or 1/I mix-ups
 const CODE_RE = /^[A-HJ-NP-Z2-9]{6}$/;
@@ -72,6 +79,19 @@ function cleanName(raw) {
 
 const colorFor = pid => COLORS[parseInt(pid.slice(0, 4), 16) % COLORS.length];
 
+// Works out the image type from the file's first bytes, not from what the browser claims.
+// Only JPG, PNG, GIF and WebP; never SVG, which can carry scripts.
+function sniff(b) {
+  if (b.length < 12) return null;
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'image/png';
+  if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38) return 'image/gif';
+  if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) return 'image/webp';
+  return null;
+}
+
+const randomHex = bytes => Array.from(crypto.getRandomValues(new Uint8Array(bytes)), b => b.toString(16).padStart(2, '0')).join('');
+
 async function readJson(req) {
   try { return JSON.parse(await req.text()) || {}; } catch (e) { return {}; }
 }
@@ -108,11 +128,35 @@ export async function handleChat(req, env, url, cors, originOk) {
     headers.set('X-Chat-Ip', ip);
     headers.set('X-Chat-Room', room);
     headers.set('X-Chat-Admin', admin ? '1' : '0');
+    headers.set('X-Chat-Images', admin || (await hub.imagesOn()) ? '1' : '0');
     return roomStub(env, room).fetch(new Request(url.toString(), { headers }));
+  }
+
+  const img = url.pathname.match(/^\/chat\/img\/(public|[A-HJ-NP-Z2-9]{6})\/([0-9a-f]{16})$/);
+  if (img && req.method === 'GET') {
+    return roomStub(env, img[1]).fetch(new Request(url.toString(), { headers: { 'X-Chat-Op': 'img-get', 'X-Chat-Img': img[2] } }));
   }
 
   if (req.method !== 'POST') return new Response('not found', { status: 404 });
   if (!originOk) return new Response('forbidden', { status: 403 });
+
+  if (url.pathname === '/chat/img') {
+    const room = url.searchParams.get('room') || '';
+    const uid = url.searchParams.get('uid') || '';
+    if (!(room === 'public' || CODE_RE.test(room)) || !UID_RE.test(uid)) return json({ error: 'bad' }, 400);
+    if (+(req.headers.get('Content-Length') || 0) > IMG_MAX) return json({ error: 'big' }, 413);
+    const pid = await hash('uid:' + uid, 6);
+    const gate = await hub.gate(ip, pid, room);
+    if (!gate.ok) return json({ error: gate.reason }, 403);
+    if (!gate.images) return json({ error: 'off' }, 403);
+    const res = await roomStub(env, room).fetch(new Request(url.toString(), {
+      method: 'POST',
+      body: await req.arrayBuffer(),
+      headers: { 'X-Chat-Op': 'img', 'X-Chat-Pid': pid, 'X-Chat-Ip': ip }
+    }));
+    return json(await res.json(), res.status);
+  }
+
   const body = await readJson(req);
 
   if (url.pathname === '/chat/create') {
@@ -140,6 +184,7 @@ export class ChatHub extends DurableObject {
       CREATE TABLE IF NOT EXISTS creates (ip TEXT NOT NULL, pid TEXT NOT NULL, ts INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
       CREATE TABLE IF NOT EXISTS admin_fails (ip TEXT PRIMARY KEY, n INTEGER NOT NULL, ts INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS reports (room TEXT NOT NULL, id INTEGER NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, name TEXT, pid TEXT, n INTEGER NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY (room, id));
     `);
   }
 
@@ -154,6 +199,19 @@ export class ChatHub extends DurableObject {
   enabled() {
     const r = this.rows("SELECT v FROM kv WHERE k = 'enabled'")[0];
     return !r || r.v !== '0';
+  }
+
+  imagesOn() {
+    const r = this.rows("SELECT v FROM kv WHERE k = 'images'")[0];
+    return !r || r.v !== '0';
+  }
+
+  report(room, m) {
+    this.sql.exec('INSERT OR REPLACE INTO reports VALUES (?, ?, ?, ?, ?, ?, ?, ?)', room, m.id, m.kind, m.body, m.name, m.pid, m.n, Date.now());
+  }
+
+  unreport(room, ids) {
+    for (const id of ids) this.sql.exec('DELETE FROM reports WHERE room = ? AND id = ?', room, id);
   }
 
   banned(ip, pid) {
@@ -173,7 +231,7 @@ export class ChatHub extends DurableObject {
     if (!this.enabled()) return { ok: false, reason: 'closed' };
     if (this.banned(ip, pid)) return { ok: false, reason: 'banned' };
     if (room !== 'public' && !this.exists(room)) return { ok: false, reason: 'noroom' };
-    return { ok: true };
+    return { ok: true, images: this.imagesOn() };
   }
 
   async create(ip, pid) {
@@ -206,6 +264,7 @@ export class ChatHub extends DurableObject {
 
   drop(code) {
     this.sql.exec('DELETE FROM rooms WHERE code = ?', code);
+    this.sql.exec('DELETE FROM reports WHERE room = ?', code);
   }
 
   // Wrong keys lock that network out of mod tools for 15 minutes after 10 tries.
@@ -234,8 +293,11 @@ export class ChatHub extends DurableObject {
 
   status() {
     this.prune();
+    this.sql.exec("DELETE FROM reports WHERE room != 'public' AND room NOT IN (SELECT code FROM rooms)");
     return {
       enabled: this.enabled(),
+      images: this.imagesOn(),
+      reports: this.rows('SELECT room, id, kind, body, name, n, ts FROM reports ORDER BY ts DESC LIMIT 100'),
       rooms: this.rows('SELECT code, created, active, users FROM rooms ORDER BY users DESC, active DESC'),
       bans: this.rows('SELECT target, kind, name, created FROM bans ORDER BY created DESC LIMIT 300')
     };
@@ -246,11 +308,18 @@ export class ChatHub extends DurableObject {
       const on = !!a.on;
       this.sql.exec("INSERT OR REPLACE INTO kv VALUES ('enabled', ?)", on ? '1' : '0');
       if (!on) await this.everyRoom(r => r.shutdown());
+    } else if (action === 'images') {
+      this.sql.exec("INSERT OR REPLACE INTO kv VALUES ('images', ?)", a.on ? '1' : '0');
+    } else if (action === 'delmsg' || action === 'dismiss') {
+      const room = String(a.room || ''), id = +a.id;
+      if (action === 'delmsg' && (room === 'public' || this.exists(room))) await roomStub(this.env, room).adminDelete(id);
+      this.unreport(room, [id]);
     } else if (action === 'unban') {
       this.sql.exec('DELETE FROM bans WHERE target = ?', String(a.target || ''));
     } else if (action === 'clear') {
       const code = String(a.code || '');
       if (code === 'public' || this.exists(code)) await roomStub(this.env, code).adminClear();
+      this.sql.exec('DELETE FROM reports WHERE room = ?', code);
     } else if (action === 'delete') {
       const code = String(a.code || '');
       if (this.exists(code)) {
@@ -271,6 +340,8 @@ export class ChatRoom extends DurableObject {
       CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
       CREATE TABLE IF NOT EXISTS blocks (pid TEXT NOT NULL, kind TEXT NOT NULL, until INTEGER NOT NULL, PRIMARY KEY (pid, kind));
       CREATE TABLE IF NOT EXISTS members (pid TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS imgs (id TEXT PRIMARY KEY, mime TEXT NOT NULL, data BLOB NOT NULL, pid TEXT NOT NULL, ts INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS reports (msg INTEGER NOT NULL, reporter TEXT NOT NULL, PRIMARY KEY (msg, reporter));
     `);
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
   }
@@ -353,8 +424,11 @@ export class ChatRoom extends DurableObject {
   }
 
   adminClear() {
-    this.sql.exec('DELETE FROM msgs');
-    this.broadcast({ t: 'clear' });
+    this.clearAll();
+  }
+
+  adminDelete(id) {
+    this.deleteMsgs([+id]);
   }
 
   destroy(reason) {
@@ -365,7 +439,7 @@ export class ChatRoom extends DurableObject {
   // ---- internals ----
 
   wipe() {
-    this.sql.exec('DELETE FROM msgs; DELETE FROM meta; DELETE FROM blocks; DELETE FROM members;');
+    this.sql.exec('DELETE FROM msgs; DELETE FROM meta; DELETE FROM blocks; DELETE FROM members; DELETE FROM imgs; DELETE FROM reports;');
     this.ctx.storage.deleteAlarm();
   }
 
@@ -378,13 +452,96 @@ export class ChatRoom extends DurableObject {
   }
 
   purge(pid, ip) {
-    const ids = this.rows('SELECT id FROM msgs WHERE pid = ? OR (? IS NOT NULL AND ip = ?)', pid, ip, ip).map(r => r.id);
+    this.deleteMsgs(this.rows('SELECT id FROM msgs WHERE pid = ? OR (? IS NOT NULL AND ip = ?)', pid, ip, ip).map(r => r.id));
+  }
+
+  // Deletes messages along with their images and reports, and tells everyone.
+  deleteMsgs(ids) {
+    ids = ids.filter(id => Number.isInteger(id));
     if (!ids.length) return;
-    this.sql.exec('DELETE FROM msgs WHERE pid = ? OR (? IS NOT NULL AND ip = ?)', pid, ip, ip);
+    let reported = false;
+    for (const id of ids) {
+      const m = this.rows('SELECT kind, body FROM msgs WHERE id = ?', id)[0];
+      if (m && m.kind === 'image') this.sql.exec('DELETE FROM imgs WHERE id = ?', m.body);
+      if (this.rows('SELECT 1 FROM reports WHERE msg = ? LIMIT 1', id).length) reported = true;
+      this.sql.exec('DELETE FROM reports WHERE msg = ?', id);
+      this.sql.exec('DELETE FROM msgs WHERE id = ?', id);
+    }
     this.broadcast({ t: 'del', ids });
+    if (reported) this.ctx.waitUntil(hubStub(this.env).unreport(this.code(), ids).catch(() => {}));
+  }
+
+  clearAll() {
+    this.sql.exec('DELETE FROM msgs; DELETE FROM imgs; DELETE FROM reports;');
+    this.broadcast({ t: 'clear' });
+  }
+
+  // Stores a message, keeps only the newest ones, and sends it to everyone.
+  post(a, kind, body, now) {
+    const row = this.rows(
+      'INSERT INTO msgs (pid, ip, name, color, role, kind, body, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id, pid, name, color, role, kind, body, ts',
+      a.pid, a.ip, a.name, a.color, a.role, kind, body, now
+    )[0];
+    this.broadcast({ t: 'msg', m: row });
+    const old = this.rows('SELECT id FROM msgs WHERE id <= ?', row.id - HISTORY).map(r => r.id);
+    const extraImgs = this.rows("SELECT id FROM msgs WHERE kind = 'image' ORDER BY id DESC LIMIT -1 OFFSET ?", IMG_KEEP).map(r => r.id);
+    this.deleteMsgs([...new Set([...old, ...extraImgs])]);
+    return row;
+  }
+
+  async upload(req) {
+    const pid = req.headers.get('X-Chat-Pid');
+    const json = (body, status = 200) => Response.json(body, { status });
+    const ws = this.sockets().find(s => s.deserializeAttachment().pid === pid);
+    if (!ws) return json({ error: 'offline' }, 403);
+    const a = ws.deserializeAttachment();
+    const now = Date.now();
+
+    const muted = this.blockedUntil(pid, 'mute');
+    if (muted) return json({ error: 'muted', until: muted }, 403);
+    if (a.role !== 'admin') {
+      const gap = Math.max(IMG_GAP_MS, this.settings().slow * 1000);
+      const last = Math.max(0, ...this.sockets().filter(s => s.deserializeAttachment().pid === pid).map(s => s.deserializeAttachment().lastImg || 0));
+      if (now - last < gap) return json({ error: 'slow', wait: gap - (now - last) }, 429);
+    }
+
+    const buf = await req.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    if (!bytes.length || bytes.length > IMG_MAX) return json({ error: 'big' }, 413);
+    const mime = sniff(bytes);
+    if (!mime) return json({ error: 'type' }, 415);
+
+    const id = randomHex(8);
+    this.sql.exec('INSERT INTO imgs VALUES (?, ?, ?, ?, ?)', id, mime, buf, pid, now);
+    a.lastImg = now;
+    a.last = now;
+    ws.serializeAttachment(a);
+    this.post(a, 'image', id, now);
+    return json({ ok: true, id });
+  }
+
+  serveImg(id) {
+    const r = this.rows('SELECT mime, data FROM imgs WHERE id = ?', id)[0];
+    if (!r) return new Response('gone', { status: 404, headers: { 'Cache-Control': 'no-store' } });
+    return new Response(r.data, {
+      headers: {
+        'Content-Type': r.mime,
+        'Cache-Control': 'public, max-age=31536000, immutable',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
+        'Cross-Origin-Resource-Policy': 'cross-origin'
+      }
+    });
   }
 
   async fetch(req) {
+    const op = req.headers.get('X-Chat-Op');
+    if (op === 'img-get') return this.serveImg(req.headers.get('X-Chat-Img'));
+    if (op === 'img') {
+      if (!this.code()) return Response.json({ error: 'noroom' }, { status: 404 });
+      return this.upload(req);
+    }
+
     const url = new URL(req.url);
     const pid = req.headers.get('X-Chat-Pid');
     const ip = req.headers.get('X-Chat-Ip');
@@ -431,6 +588,7 @@ export class ChatRoom extends DurableObject {
       users: this.users(),
       msgs: this.history(),
       ...this.settings(),
+      images: req.headers.get('X-Chat-Images') !== '0',
       muted: this.blockedUntil(pid, 'mute')
     });
     if (!wasHere) this.broadcast({ t: 'join', u: me }, server);
@@ -453,18 +611,17 @@ export class ChatRoom extends DurableObject {
       case 'sticker':
         return this.say(ws, a, m, mod);
 
-      case 'del': {
+      case 'del':
         if (!mod) return;
-        const id = +m.id;
-        this.sql.exec('DELETE FROM msgs WHERE id = ?', id);
-        return this.broadcast({ t: 'del', ids: [id] });
-      }
+        return this.deleteMsgs([+m.id]);
 
       case 'clear':
         if (!mod) return;
-        this.sql.exec('DELETE FROM msgs');
-        this.broadcast({ t: 'clear' });
+        this.clearAll();
         return this.sys(`${a.name} cleared the chat.`);
+
+      case 'report':
+        return this.report(ws, a, +m.id);
 
       case 'slow': {
         const secs = +m.secs;
@@ -567,12 +724,26 @@ export class ChatRoom extends DurableObject {
 
     a.last = now;
     ws.serializeAttachment(a);
-    const row = this.rows(
-      'INSERT INTO msgs (pid, ip, name, color, role, kind, body, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id, pid, name, color, role, kind, body, ts',
-      a.pid, a.ip, a.name, a.color, a.role, kind, body, now
-    )[0];
-    this.sql.exec('DELETE FROM msgs WHERE id <= ?', row.id - HISTORY);
-    this.broadcast({ t: 'msg', m: row });
+    this.post(a, kind, body, now);
+  }
+
+  // Anyone can report a message. The mods see it in Mod tools, and once REPORT_HIDE
+  // different people report the same message it's removed automatically.
+  report(ws, a, id) {
+    const m = this.rows('SELECT id, pid, name, role, kind, body FROM msgs WHERE id = ?', id)[0];
+    if (!m || m.pid === a.pid) return;
+    const now = Date.now();
+    if (now - (a.rStart || 0) > 60e3) { a.rStart = now; a.rN = 0; }
+    if (++a.rN > REPORTS_PER_MIN) { ws.serializeAttachment(a); return; }
+    ws.serializeAttachment(a);
+    this.sql.exec('INSERT OR IGNORE INTO reports VALUES (?, ?)', id, a.pid);
+    const n = this.rows('SELECT COUNT(*) AS n FROM reports WHERE msg = ?', id)[0].n;
+    this.send(ws, { t: 'notice', key: 'reported' });
+    if (n >= REPORT_HIDE && m.role !== 'admin') {
+      this.deleteMsgs([id]);
+      return this.sys('A message was removed after people reported it.');
+    }
+    this.ctx.waitUntil(hubStub(this.env).report(this.code(), { id, kind: m.kind, body: m.body, name: m.name, pid: m.pid, n }).catch(() => {}));
   }
 
   webSocketClose(ws) { this.left(ws); }
