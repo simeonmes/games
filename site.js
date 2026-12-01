@@ -2,7 +2,7 @@
 // views page can show who is on right now. It talks to our own Cloudflare Worker
 // (see counter/), which ad-block lists don't know about.
 (function () {
-  var SERVER = 'games-live.YOUR-SUBDOMAIN.workers.dev';
+  var SERVER = 'games-live.simeonmeseret18.workers.dev';
   if (SERVER.indexOf('YOUR-SUBDOMAIN') !== -1) return;
 
   var path = location.pathname.replace(/index\.html$/, '');

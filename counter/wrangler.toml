@@ -12,3 +12,16 @@ class_name = "Counter"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Counter"]
+
+# Chat (chat.js). CHAT_ADMIN_KEY, the mod password, is a secret set by the deploy Action.
+[[durable_objects.bindings]]
+name = "CHAT_HUB"
+class_name = "ChatHub"
+
+[[durable_objects.bindings]]
+name = "CHAT_ROOM"
+class_name = "ChatRoom"
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["ChatHub", "ChatRoom"]

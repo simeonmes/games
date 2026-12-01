@@ -6,8 +6,12 @@
 //                                while the page is open, which is how "on now" is counted.
 //   POST /p                      Fallback when WebSockets fail: {"path": …, "vid": …}
 //   GET  /summary                JSON: on now, today, all time.
+//   /chat/…                      The chat; see chat.js.
 
 import { DurableObject } from 'cloudflare:workers';
+import { handleChat } from './chat.js';
+
+export { ChatHub, ChatRoom } from './chat.js';
 
 const LIVE_TIMEOUT_MS = 75 * 1000; // site.js pings every 30s; two missed pings = gone
 const BOT_UA = /bot|crawl|spider|slurp|headless|lighthouse|preview|facebookexternalhit|curl|wget|python|node-fetch|go-http/i;
@@ -21,7 +25,10 @@ export default {
     const counter = env.COUNTER.get(env.COUNTER.idFromName('site'));
 
     if (req.method === 'OPTIONS') {
-      return new Response(null, { headers: { ...cors, 'Access-Control-Allow-Methods': 'GET, POST' } });
+      return new Response(null, { headers: { ...cors, 'Access-Control-Allow-Methods': 'GET, POST', 'Access-Control-Allow-Headers': 'Content-Type' } });
+    }
+    if (url.pathname.startsWith('/chat/')) {
+      return handleChat(req, env, url, cors, allowed.includes(origin));
     }
     if (url.pathname === '/summary' && req.method === 'GET') {
       const res = await counter.fetch(req);

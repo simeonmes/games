@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#070a16">
+<title>Chat</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>💬</text></svg>">
+<link rel="stylesheet" href="style.css?v=1">
+</head>
+<body>
+<div id="app">
+  <aside id="side">
+    <a class="back" href="../index.html">← All games</a>
+    <h1>CHAT</h1>
+
+    <div class="side-label">Rooms</div>
+    <nav id="rooms" aria-label="Rooms"></nav>
+
+    <div class="side-actions">
+      <button id="newRoom" class="btn">+ New private room</button>
+      <button id="joinRoom" class="btn ghost">Join with code</button>
+    </div>
+
+    <div class="side-foot">
+      <div class="me">
+        <span class="swatch" id="meSwatch"></span>
+        <span id="meName">…</span>
+        <button id="rename" class="link">Change</button>
+      </div>
+      <button id="modBtn" class="link small">Mod tools</button>
+    </div>
+  </aside>
+
+  <main id="main">
+    <header id="roomHead">
+      <div class="title">
+        <h2 id="roomTitle">Public chat</h2>
+        <div id="roomSub" class="sub"></div>
+      </div>
+      <div class="head-actions">
+        <span id="status" class="status"></span>
+        <button id="inviteBtn" class="btn ghost" hidden>Copy invite link</button>
+        <div class="menu-wrap">
+          <button id="toolsBtn" class="btn ghost" hidden aria-haspopup="true">Room tools ▾</button>
+          <div id="toolsMenu" class="menu" hidden>
+            <label class="menu-row">Slow mode
+              <select id="slowSel">
+                <option value="0">Off</option>
+                <option value="5">5 seconds</option>
+                <option value="10">10 seconds</option>
+                <option value="30">30 seconds</option>
+                <option value="60">1 minute</option>
+              </select>
+            </label>
+            <button id="lockBtn" class="menu-item">Lock room</button>
+            <button id="clearBtn" class="menu-item">Clear all messages</button>
+            <button id="closeRoomBtn" class="menu-item danger">Delete room</button>
+          </div>
+        </div>
+        <button id="usersBtn" class="btn ghost" title="Who's here">👥 <span id="userCount">0</span></button>
+      </div>
+    </header>
+
+    <div id="banner" hidden>
+      <p id="bannerText"></p>
+      <div id="bannerActions"></div>
+    </div>
+
+    <section id="log" aria-live="polite" aria-label="Messages"></section>
+    <button id="newMsgs" hidden>New messages ↓</button>
+
+    <div id="notice" role="status" hidden></div>
+
+    <form id="composer" autocomplete="off">
+      <div class="menu-wrap">
+        <button type="button" id="stickerBtn" class="icon-btn" title="Stickers" aria-haspopup="true">😀</button>
+        <div id="stickers" class="menu sticker-grid" hidden></div>
+      </div>
+      <input id="input" maxlength="300" placeholder="Message the public chat" aria-label="Message">
+      <span id="count"></span>
+      <button id="sendBtn" class="btn">Send</button>
+    </form>
+  </main>
+
+  <aside id="people" aria-label="Who's here">
+    <h3>Here now <span id="peopleCount"></span></h3>
+    <ul id="userList"></ul>
+  </aside>
+</div>
+
+<div id="userMenu" class="menu floating" hidden></div>
+<div id="toast" hidden></div>
+
+<dialog id="nameDlg">
+  <form method="dialog" id="nameForm">
+    <h2 id="nameTitle">Welcome to chat</h2>
+    <ul class="rules" id="rules">
+      <li>Be kind. No bullying, hate or threats.</li>
+      <li>No links, and don't share personal info like your address, phone, school or socials.</li>
+      <li>A filter blocks bad words. Mods can see every room, including private ones, and can mute, kick or ban.</li>
+    </ul>
+    <label for="nameInput">Pick a nickname</label>
+    <input id="nameInput" maxlength="20" autocomplete="off" spellcheck="false">
+    <p class="err" id="nameErr"></p>
+    <div class="dlg-actions">
+      <button type="button" id="nameCancel" class="btn ghost" hidden>Cancel</button>
+      <button id="nameOk" class="btn">Start chatting</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="joinDlg">
+  <form method="dialog" id="joinForm">
+    <h2>Join a private room</h2>
+    <label for="codeInput">Room code</label>
+    <input id="codeInput" class="code" maxlength="8" autocomplete="off" spellcheck="false" placeholder="K7QX2M">
+    <p class="err" id="joinErr"></p>
+    <div class="dlg-actions">
+      <button type="button" class="btn ghost" data-close>Cancel</button>
+      <button class="btn">Join</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="modDlg">
+  <div id="modLogin">
+    <h2>Mod tools</h2>
+    <form id="modForm">
+      <label for="modKey">Admin key</label>
+      <input id="modKey" type="password" autocomplete="current-password">
+      <p class="err" id="modErr"></p>
+      <div class="dlg-actions">
+        <button type="button" class="btn ghost" data-close>Cancel</button>
+        <button class="btn">Unlock</button>
+      </div>
+    </form>
+  </div>
+  <div id="modPanel" hidden>
+    <div class="mod-head">
+      <h2>Mod tools</h2>
+      <div>
+        <button id="modRefresh" class="btn ghost">Refresh</button>
+        <button type="button" class="btn ghost" data-close>Close</button>
+      </div>
+    </div>
+    <section class="mod-sec">
+      <div class="mod-row">
+        <div><b>Chat is <span id="modState">on</span></b><div class="sub">Turning it off disconnects everyone in every room.</div></div>
+        <button id="modToggle" class="btn"></button>
+      </div>
+      <div class="mod-row">
+        <div><b>Public room</b></div>
+        <div>
+          <button class="btn ghost" data-open="public">Open</button>
+          <button class="btn ghost" data-clear="public">Clear messages</button>
+        </div>
+      </div>
+    </section>
+    <section class="mod-sec">
+      <h3>Private rooms <span id="modRoomCount" class="sub"></span></h3>
+      <table class="mod-table"><thead><tr><th>Code</th><th>Here now</th><th>Last active</th><th></th></tr></thead><tbody id="modRooms"></tbody></table>
+    </section>
+    <section class="mod-sec">
+      <h3>Bans <span id="modBanCount" class="sub"></span></h3>
+      <table class="mod-table"><thead><tr><th>Name</th><th>Type</th><th>When</th><th></th></tr></thead><tbody id="modBans"></tbody></table>
+    </section>
+    <button id="modLock" class="link small">Forget admin key on this device</button>
+  </div>
+</dialog>
+
+<script src="js/stickers.js?v=1"></script>
+<script src="js/chat.js?v=1"></script>
+<script src="../site.js" async></script>
+</body>
+</html>

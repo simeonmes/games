@@ -1,4 +1,4 @@
-name: Deploy view counter
+name: Deploy server (views + chat)
 
 on:
   workflow_dispatch:
@@ -17,3 +17,7 @@ jobs:
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           workingDirectory: counter
           wranglerVersion: '4.151.3'
+          secrets: |
+            CHAT_ADMIN_KEY
+        env:
+          CHAT_ADMIN_KEY: ${{ secrets.CHAT_ADMIN_KEY }}
