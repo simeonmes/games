@@ -105,6 +105,8 @@
   }
   .soon .play { background: none; color: var(--dim); box-shadow: none; padding-left: 0; font-style: normal; letter-spacing: 1px; font-weight: 700; }
 
+  .views { font-size: 12px; color: var(--dim); font-variant-numeric: tabular-nums; margin-top: -4px; }
+
   footer { margin-top: 36px; text-align: center; color: var(--dim); font-size: 12px; }
   .views-badge { display: block; max-width: 100%; height: auto; margin: 12px auto 0; }
 </style>
@@ -234,5 +236,22 @@
   </footer>
 </div>
 <script src="site.js" async></script>
+<script>
+  // Shows each game's all-time views under its title. Same server as site.js.
+  fetch('https://games-live.simeonmeseret18.workers.dev/counts')
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (data) {
+      if (!data) return;
+      document.querySelectorAll('a.game').forEach(function (a) {
+        var n = data.pages[new URL(a.href).pathname.replace(/index\.html$/, '')];
+        if (!n) return;
+        var el = document.createElement('div');
+        el.className = 'views';
+        el.textContent = '👁 ' + (n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1).replace(/\.0$/, '') + 'k' : n) + ' view' + (n === 1 ? '' : 's');
+        a.querySelector('h2').after(el);
+      });
+    })
+    .catch(function () {});
+</script>
 </body>
 </html>
