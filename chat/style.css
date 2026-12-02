@@ -134,7 +134,7 @@ button { cursor: pointer; }
 #meName { font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #meStatus { font-size: 12px; }
 #meBtn .gear { color: var(--muted); font-size: 17px; }
-#modBtn { margin: 4px 6px 0; }
+#modBtn, #spokesBtn { margin: 4px 6px 0; }
 
 /* ---- avatars ---- */
 .av {

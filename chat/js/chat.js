@@ -108,6 +108,7 @@
     typing: new Map(),                // view key → Map(pid → { name, ts })
     dmMuted: 0,
     adminKey: sload('chat-admin'),
+    spokesKey: sload('chat-spokes'),
     uploading: false,
     lastSent: 0,
     pendingGo: null,
@@ -142,6 +143,7 @@
   const myRole = srv => (srv && srv.me && srv.me.role) || '';
   const viewKey = () => S.view.kind === 'srv' ? S.view.code + ':' + S.view.ch : S.view.dm ? 'dm:' + S.view.dm : '';
   const adminQ = () => S.adminKey ? '&admin=' + encodeURIComponent(S.adminKey) : '';
+  const spokesQ = () => S.spokesKey ? '&spokes=' + encodeURIComponent(S.spokesKey) : '';
 
   // ---------- roles and permissions (the server checks all of this again) ----------
   const roleById = (srv, id) => srv.roles.find(r => r.id === id);
@@ -232,7 +234,7 @@
 
   function connectServer(srv) {
     if (!S.me) return;
-    const q = `code=${srv.code}&uid=${uid}${srv.joining ? '&join=1' : ''}${adminQ()}`;
+    const q = `code=${srv.code}&uid=${uid}${srv.joining ? '&join=1' : ''}${adminQ() || spokesQ()}`;
     openSock(srv, `${WS_BASE}/chat/ws/srv?${q}`, m => handleSrv(srv, m));
     if (isView(srv)) renderStatus();
   }
@@ -2817,14 +2819,14 @@
       if (e.message === 'key') {
         ssave('chat-admin', S.adminKey = null);
         $('modLogin').hidden = false; $('modPanel').hidden = true;
-        $('modErr').textContent = 'Your key stopped working. Enter it again.';
+        $('modErr').textContent = 'The admin key stopped working. Enter it again.';
       } else toast("Couldn't reach the chat server");
     }
   }
 
-  // Opens any server as a site mod, without joining it.
-  function modOpen(code) {
-    $('modDlg').close();
+  // Opens any server as a site mod (or Spokesperson), without joining it.
+  function modOpen(code, dlg = 'modDlg') {
+    $(dlg).close();
     let srv = S.servers.get(code);
     if (!srv) { srv = newServer(code, code, '', 'server'); srv.viewOnly = true; connectServer(srv); }
     S.pendingGo = srv.ready ? null : code;
@@ -2844,14 +2846,7 @@
     return r.body;
   }
 
-  // A Spokesperson key only gets the server list, with an Open button.
   function renderMod(st) {
-    S.spokes = !!st.spokes;
-    $('modTitle').textContent = S.spokes ? 'Spokesperson' : 'Mod tools';
-    for (const id of ['modSiteSec', 'modReportSec', 'modBanSec']) $(id).hidden = S.spokes;
-    $('modSrvHint').hidden = !S.spokes;
-    if (S.spokes) return renderModServers(st);
-
     $('modState').textContent = st.enabled ? 'on' : 'off';
     const tog = $('modToggle');
     tog.textContent = st.enabled ? 'Turn chat off' : 'Turn chat on';
@@ -2913,7 +2908,24 @@
       reps.append(tr);
     }
 
-    renderModServers(st);
+    const srvs = $('modServers');
+    srvs.replaceChildren();
+    $('modSrvCount').textContent = `· ${st.servers.length} (plus ${st.groups || 0} group DMs)`;
+    if (!st.servers.length) emptyRow(srvs, 'No servers yet.', 6);
+    for (const s of st.servers) {
+      const tr = el('tr');
+      tr.append(el('td', '', s.name), el('td', 'code', s.code), el('td', '', String(s.members)), el('td', '', String(s.online)), el('td', '', fmtAgo(s.active)));
+      const td = el('td');
+      const open = el('button', 'btn ghost', 'Open');
+      open.addEventListener('click', () => modOpen(s.code));
+      const clear = el('button', 'btn ghost', 'Clear');
+      clear.addEventListener('click', () => { if (confirm(`Delete every message in ${s.name}?`)) refreshMod('clear', { code: s.code }); });
+      const del = el('button', 'btn danger', 'Delete');
+      del.addEventListener('click', () => { if (confirm(`Delete ${s.name} (${s.code})? Everyone in it loses it.`)) refreshMod('delete', { code: s.code }); });
+      td.append(open, clear, del);
+      tr.append(td);
+      srvs.append(tr);
+    }
 
     const bans = $('modBans');
     bans.replaceChildren();
@@ -2931,30 +2943,6 @@
     }
   }
 
-  function renderModServers(st) {
-    const srvs = $('modServers');
-    srvs.replaceChildren();
-    $('modSrvCount').textContent = S.spokes ? `· ${st.servers.length}` : `· ${st.servers.length} (plus ${st.groups || 0} group DMs)`;
-    if (!st.servers.length) emptyRow(srvs, 'No servers yet.', 6);
-    for (const s of st.servers) {
-      const tr = el('tr');
-      tr.append(el('td', '', s.name), el('td', 'code', s.code), el('td', '', String(s.members)), el('td', '', String(s.online)), el('td', '', fmtAgo(s.active)));
-      const td = el('td');
-      const open = el('button', 'btn ghost', 'Open');
-      open.addEventListener('click', () => modOpen(s.code));
-      td.append(open);
-      if (!S.spokes) {
-        const clear = el('button', 'btn ghost', 'Clear');
-        clear.addEventListener('click', () => { if (confirm(`Delete every message in ${s.name}?`)) refreshMod('clear', { code: s.code }); });
-        const del = el('button', 'btn danger', 'Delete');
-        del.addEventListener('click', () => { if (confirm(`Delete ${s.name} (${s.code})? Everyone in it loses it.`)) refreshMod('delete', { code: s.code }); });
-        td.append(clear, del);
-      }
-      tr.append(td);
-      srvs.append(tr);
-    }
-  }
-
   $('modBtn').addEventListener('click', () => {
     if (!CONFIGURED) return toast("Chat isn't switched on yet");
     openMod();
@@ -2966,14 +2954,14 @@
     try {
       const { ok, status, data } = await post('/chat/admin', { key, action: 'status' });
       if (!ok) {
-        $('modErr').textContent = data.error === 'nokey' ? "The server doesn't have any mod keys set (CHAT_ADMIN_KEY)."
+        $('modErr').textContent = data.error === 'nokey' ? "The server doesn't have an admin key set (CHAT_ADMIN_KEY)."
           : status === 403 ? 'Wrong key. (Too many wrong tries locks mod tools for 15 minutes.)' : 'Something went wrong.';
         return;
       }
       ssave('chat-admin', S.adminKey = key);
       $('modLogin').hidden = true; $('modPanel').hidden = false;
       renderMod(data);
-      reconnectAll(); // rejoin everything as a site mod or Spokesperson
+      reconnectAll(); // rejoin everything as a site mod
     } catch (err) {
       $('modErr').textContent = "Couldn't reach the chat server.";
     }
@@ -2982,8 +2970,79 @@
   $('modLock').addEventListener('click', () => {
     ssave('chat-admin', S.adminKey = null);
     $('modDlg').close();
-    toast(S.spokes ? 'Spokesperson key forgotten' : 'Admin key forgotten');
-    for (const [code, srv] of S.servers) if (srv.viewOnly) dropServer(code);
+    toast('Admin key forgotten');
+    if (!S.spokesKey) for (const [code, srv] of S.servers) if (srv.viewOnly) dropServer(code);
+    reconnectAll();
+  });
+
+  // ---------- Spokesperson panel ----------
+  // Its own key and its own panel: a list of servers to open and post in. Nothing else.
+  function openSpokes() {
+    $('spokesErr').textContent = '';
+    $('spokesDlg').showModal();
+    if (S.spokesKey) { $('spokesLogin').hidden = true; $('spokesPanel').hidden = false; refreshSpokes(); }
+    else { $('spokesLogin').hidden = false; $('spokesPanel').hidden = true; $('spokesKey').value = ''; $('spokesKey').focus(); }
+  }
+
+  async function refreshSpokes() {
+    try {
+      const { ok, data } = await post('/chat/spokes', { key: S.spokesKey });
+      if (ok) return renderSpokes(data);
+      if (data.error === 'key') {
+        ssave('chat-spokes', S.spokesKey = null);
+        $('spokesLogin').hidden = false; $('spokesPanel').hidden = true;
+        $('spokesErr').textContent = 'Your Spokesperson key stopped working. Enter it again.';
+      } else toast("Couldn't reach the chat server");
+    } catch (e) {
+      toast("Couldn't reach the chat server");
+    }
+  }
+
+  function renderSpokes(st) {
+    const srvs = $('spokesServers');
+    srvs.replaceChildren();
+    $('spokesCount').textContent = `· ${st.servers.length}`;
+    if (!st.servers.length) emptyRow(srvs, 'No servers yet.', 4);
+    for (const s of st.servers) {
+      const tr = el('tr');
+      tr.append(el('td', '', s.name), el('td', '', String(s.members)), el('td', '', String(s.online)));
+      const td = el('td');
+      const open = el('button', 'btn ghost', 'Open');
+      open.addEventListener('click', () => modOpen(s.code, 'spokesDlg'));
+      td.append(open);
+      tr.append(td);
+      srvs.append(tr);
+    }
+  }
+
+  $('spokesBtn').addEventListener('click', () => {
+    if (!CONFIGURED) return toast("Chat isn't switched on yet");
+    openSpokes();
+  });
+  $('spokesForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    const key = $('spokesKey').value;
+    if (!key) return;
+    try {
+      const { ok, status, data } = await post('/chat/spokes', { key });
+      if (!ok) {
+        $('spokesErr').textContent = data.error === 'nokey' ? "The server doesn't have a Spokesperson key set (CHAT_SPOKES_KEY)."
+          : status === 403 ? 'Wrong key. (Too many wrong tries locks you out for 15 minutes.)' : 'Something went wrong.';
+        return;
+      }
+      ssave('chat-spokes', S.spokesKey = key);
+      $('spokesLogin').hidden = true; $('spokesPanel').hidden = false;
+      renderSpokes(data);
+    } catch (err) {
+      $('spokesErr').textContent = "Couldn't reach the chat server.";
+    }
+  });
+  $('spokesRefresh').addEventListener('click', () => refreshSpokes());
+  $('spokesLock').addEventListener('click', () => {
+    ssave('chat-spokes', S.spokesKey = null);
+    $('spokesDlg').close();
+    toast('Spokesperson key forgotten');
+    if (!S.adminKey) for (const [code, srv] of S.servers) if (srv.viewOnly) dropServer(code);
     reconnectAll();
   });
 

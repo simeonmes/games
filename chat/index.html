@@ -44,6 +44,7 @@
         <span class="gear">⚙</span>
       </button>
       <button id="modBtn" class="link small">Mod tools</button>
+      <button id="spokesBtn" class="link small">Spokesperson</button>
     </footer>
   </aside>
 
@@ -399,7 +400,7 @@
   <div id="modLogin">
     <h2>Mod tools</h2>
     <form id="modForm">
-      <label for="modKey">Admin or Spokesperson key</label>
+      <label for="modKey">Admin key</label>
       <input id="modKey" type="password" autocomplete="current-password">
       <p class="err" id="modErr"></p>
       <div class="dlg-actions">
@@ -410,13 +411,13 @@
   </div>
   <div id="modPanel" hidden>
     <div class="mod-head">
-      <h2 id="modTitle">Mod tools</h2>
+      <h2>Mod tools</h2>
       <div>
         <button id="modRefresh" class="btn ghost">Refresh</button>
         <button type="button" class="btn ghost" data-close>Close</button>
       </div>
     </div>
-    <section class="mod-sec" id="modSiteSec">
+    <section class="mod-sec">
       <div class="mod-row">
         <div><b>Chat is <span id="modState">on</span></b><div class="sub">Turning it off disconnects everyone in every server.</div></div>
         <button id="modToggle" class="btn"></button>
@@ -426,21 +427,51 @@
         <button id="modImgToggle" class="btn ghost"></button>
       </div>
     </section>
-    <section class="mod-sec" id="modReportSec">
+    <section class="mod-sec">
       <h3>Reported messages <span id="modReportCount" class="sub"></span></h3>
       <div class="sub" style="margin-bottom:8px">Server messages are removed automatically once 3 different people report them. DMs can't be opened; you see only the reported message.</div>
       <table class="mod-table"><thead><tr><th>From</th><th>Message</th><th>Where</th><th>Reports</th><th></th></tr></thead><tbody id="modReports"></tbody></table>
     </section>
     <section class="mod-sec">
       <h3>Servers <span id="modSrvCount" class="sub"></span></h3>
-      <div class="sub" id="modSrvHint" hidden style="margin-bottom:8px">Open any server to post in it as a Spokesperson. You don't join it, and you can only see its public channels.</div>
       <table class="mod-table"><thead><tr><th>Name</th><th>Code</th><th>Members</th><th>Online</th><th>Last active</th><th></th></tr></thead><tbody id="modServers"></tbody></table>
     </section>
-    <section class="mod-sec" id="modBanSec">
+    <section class="mod-sec">
       <h3>Bans <span id="modBanCount" class="sub"></span></h3>
       <table class="mod-table"><thead><tr><th>Name</th><th>Type</th><th>When</th><th></th></tr></thead><tbody id="modBans"></tbody></table>
     </section>
-    <button id="modLock" class="link small">Forget my key on this device</button>
+    <button id="modLock" class="link small">Forget admin key on this device</button>
+  </div>
+</dialog>
+
+<!-- Spokesperson panel: only a list of servers to open and post in -->
+<dialog id="spokesDlg">
+  <div id="spokesLogin">
+    <h2>Spokesperson</h2>
+    <form id="spokesForm">
+      <label for="spokesKey">Spokesperson key</label>
+      <input id="spokesKey" type="password" autocomplete="current-password">
+      <p class="err" id="spokesErr"></p>
+      <div class="dlg-actions">
+        <button type="button" class="btn ghost" data-close>Cancel</button>
+        <button class="btn">Unlock</button>
+      </div>
+    </form>
+  </div>
+  <div id="spokesPanel" hidden>
+    <div class="mod-head">
+      <h2>Spokesperson</h2>
+      <div>
+        <button id="spokesRefresh" class="btn ghost">Refresh</button>
+        <button type="button" class="btn ghost" data-close>Close</button>
+      </div>
+    </div>
+    <section class="mod-sec">
+      <h3>Servers <span id="spokesCount" class="sub"></span></h3>
+      <div class="sub" style="margin-bottom:8px">Open any server to post in it. You don't join it, and you only see its public channels.</div>
+      <table class="mod-table"><thead><tr><th>Name</th><th>Members</th><th>Online</th><th></th></tr></thead><tbody id="spokesServers"></tbody></table>
+    </section>
+    <button id="spokesLock" class="link small">Forget Spokesperson key on this device</button>
   </div>
 </dialog>
 

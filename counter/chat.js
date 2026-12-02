@@ -8,12 +8,15 @@
 //                                                          list, friends, DMs, blocks
 //   GET  /chat/ws/play?uid=…&game=…                        Held open by site.js on a game page, so
 //                                                          others see "Playing …"
-//   GET  /chat/ws/srv?code=…&uid=…[&join=1][&admin=KEY]   WebSocket into one server or group DM
+//   GET  /chat/ws/srv?code=…&uid=…[&join=1][&admin=KEY or &spokes=KEY]
+//                                                          WebSocket into one server or group DM
 //   POST /chat/profile  {"uid", "name", "color", "avatar", "bio", "status", "showGame"}
 //   POST /chat/create   {"uid", "name", "icon"}            Makes a server → {"code": …}
 //   POST /chat/img?code=…&ch=…&uid=…   (image bytes)       Posts an image to a channel
 //   GET  /chat/img/CODE/ID                                 An image
-//   POST /chat/admin    {"key", "action", …}               Mod panel (needs CHAT_ADMIN_KEY; CHAT_SPOKES_KEY only lists servers)
+//   POST /chat/admin    {"key", "action", …}               Mod panel (needs CHAT_ADMIN_KEY)
+//   POST /chat/spokes   {"key"}                            Spokesperson panel: the server list
+//                                                          (needs CHAT_SPOKES_KEY)
 //
 // ChatHub (one object): the list of servers, site-wide bans, reports, the on/off switches.
 // ChatServer (one per server or group DM): channels, messages, members, roles, everything inside.
@@ -89,13 +92,6 @@ const MOD_PERMS = P.CHANNELS | P.MESSAGES | P.MEMBERS | P.SERVER;
 async function hash(s, bytes) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(SALT + s));
   return [...new Uint8Array(buf)].slice(0, bytes).map(b => b.toString(16).padStart(2, '0')).join('');
-}
-
-// Which site key this is: 'admin' (site mod), 'spokes' (Spokesperson) or null.
-async function keyRole(key, env) {
-  if (await sameKey(key, env.CHAT_ADMIN_KEY)) return 'admin';
-  if (await sameKey(key, env.CHAT_SPOKES_KEY)) return 'spokes';
-  return null;
 }
 
 async function sameKey(given, real) {
@@ -268,18 +264,19 @@ export async function handleChat(req, env, url, cors, originOk) {
     const pid = await pidOf(url.searchParams.get('uid'));
     if (!pid || (kind === 'srv' && !CODE_RE.test(code)) || (kind === 'play' && !GAMES.has(url.searchParams.get('game')))) return refuse('bad');
 
-    // The same key box takes the site mod key or the Spokesperson key.
+    // Site mods send their key as admin=, Spokespeople theirs as spokes=. Each key only works in
+    // its own slot. Wrong tries of either count towards the same lockout.
     let admin = false, spokes = false;
     const key = url.searchParams.get('admin');
-    if (key && kind !== 'play') {
-      const who = await keyRole(key, env);
-      if (await hub.adminTry(ip, !!who)) { admin = who === 'admin'; spokes = who === 'spokes'; }
-    }
+    const skey = url.searchParams.get('spokes');
+    if (key && kind !== 'play') admin = await hub.adminTry(ip, await sameKey(key, env.CHAT_ADMIN_KEY));
+    else if (skey && kind === 'srv') spokes = await hub.adminTry(ip, await sameKey(skey, env.CHAT_SPOKES_KEY));
     // Spokespeople don't skip the site switch or site bans; only site mods do.
     const gate = await hub.gate(ip, pid, kind === 'srv' ? code : null, admin);
     if (!gate.ok) return refuse(gate.reason);
 
     url.searchParams.delete('admin');
+    url.searchParams.delete('spokes');
     url.searchParams.delete('uid');
     const headers = new Headers(req.headers);
     headers.set('X-Chat-Pid', pid);
@@ -345,12 +342,18 @@ export async function handleChat(req, env, url, cors, originOk) {
   }
 
   if (url.pathname === '/chat/admin') {
-    if (!env.CHAT_ADMIN_KEY && !env.CHAT_SPOKES_KEY) return json({ error: 'nokey' }, 403);
-    const who = await keyRole(String(body.key || ''), env);
-    if (!(await hub.adminTry(ip, !!who))) return json({ error: 'key' }, 403);
-    // A Spokesperson only gets the list of servers, whatever action they ask for.
-    if (who === 'spokes') return json(await hub.spokesList());
+    if (!env.CHAT_ADMIN_KEY) return json({ error: 'nokey' }, 403);
+    const ok = await hub.adminTry(ip, await sameKey(String(body.key || ''), env.CHAT_ADMIN_KEY));
+    if (!ok) return json({ error: 'key' }, 403);
     return json(await hub.admin(String(body.action || 'status'), body));
+  }
+
+  // The Spokesperson panel can only list servers; it has no actions.
+  if (url.pathname === '/chat/spokes') {
+    if (!env.CHAT_SPOKES_KEY) return json({ error: 'nokey' }, 403);
+    const ok = await hub.adminTry(ip, await sameKey(String(body.key || ''), env.CHAT_SPOKES_KEY));
+    if (!ok) return json({ error: 'key' }, 403);
+    return json(await hub.spokesList());
   }
 
   return new Response('not found', { status: 404 });
@@ -492,10 +495,9 @@ export class ChatHub extends Base {
     };
   }
 
-  // What a Spokesperson sees in Mod tools: just the servers, so they can open one.
+  // What the Spokesperson panel shows: just the servers, so they can open one.
   spokesList() {
     return {
-      spokes: true,
       servers: this.rows("SELECT code, name, active, members, online FROM servers WHERE kind = 'server' ORDER BY online DESC, active DESC")
     };
   }

@@ -57,7 +57,7 @@ async function person(name) {
   p.user = sock(`/chat/ws/user?uid=${p.uid}`);
   p.uh = await p.user.hello();
   p.srv = (code, join, admin) => sock(`/chat/ws/srv?code=${code}&uid=${p.uid}${join ? '&join=1' : ''}${admin ? '&admin=' + KEY : ''}`);
-  p.spk = code => sock(`/chat/ws/srv?code=${code}&uid=${p.uid}&admin=${SPK}`);
+  p.spk = code => sock(`/chat/ws/srv?code=${code}&uid=${p.uid}&spokes=${SPK}`);
   return p;
 }
 
@@ -439,14 +439,17 @@ ok(await amyG.next(m => m.t === 'msg' && m.m.body === 'hi group'), 'group messag
 ok((await zed.srv(gcode, true).hello())?.reason === 'notmember', "groups can't be joined with the code");
 
 console.log('Spokesperson');
-st = await post('/chat/admin', { key: SPK, action: 'status' });
-ok(st.data.spokes && st.data.servers.some(s => s.code === code) && !st.data.reports && !st.data.bans, 'the Spokesperson key lists servers and nothing else');
-await post('/chat/admin', { key: SPK, action: 'delete', code });
+st = await post('/chat/spokes', { key: SPK });
+ok(st.data.servers.some(s => s.code === code) && !st.data.reports && !st.data.bans && st.data.enabled === undefined, 'the Spokesperson panel lists servers and nothing else');
+ok((await post('/chat/admin', { key: SPK, action: 'status' })).status === 403, "the Spokesperson key doesn't open mod tools");
+ok((await post('/chat/spokes', { key: KEY })).status === 403, "and the admin key doesn't open the Spokesperson panel");
+await post('/chat/spokes', { key: SPK, action: 'delete', code });
 st = await post('/chat/admin', { key: KEY, action: 'status' });
-ok(st.data.servers.some(s => s.code === code), "it can't delete servers or use other mod actions");
+ok(st.data.servers.some(s => s.code === code), "the Spokesperson panel has no actions");
 amyS.send({ t: 'lock', on: true });
 await amyS.next(m => m.t === 'srv' && m.srv.locked);
 const sam = await person('Sam');
+ok((await sock(`/chat/ws/srv?code=${code}&uid=${sam.uid}&admin=${SPK}`).hello())?.reason === 'notmember', "the Spokesperson key doesn't work as a site mod key");
 let samS = sam.spk(code);
 h = await samS.hello();
 ok(h.t === 'hello' && h.me.role === 'spokes', 'a Spokesperson can enter a locked server without joining');

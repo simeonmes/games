@@ -112,18 +112,19 @@ The Action redeploys by itself whenever `counter/` changes on `main`.
 
 **Spokesperson** (someone you trust to make announcements)
 
-- Give them `CHAT_SPOKES_KEY`. They enter it in **Mod tools** the same way.
-- They get a list of every server and can open any of them without joining or an invite,
-  even locked ones, and send messages there. Their messages carry a SPOKESPERSON badge.
-- That's all. They can't moderate, react, vote, see private channels, open group DMs or use
-  the rest of Mod tools. Server bans, kicks, mutes, slow mode, read-only channels, the filter
+- Give them `CHAT_SPOKES_KEY`. On the chat page they click **Spokesperson** (bottom left, next
+  to Mod tools) and enter it. It only works there, and the admin key doesn't work there.
+- Their panel is just a list of every server. They can open any of them without joining or an
+  invite, even locked ones, and send messages there. Their messages carry a SPOKESPERSON badge.
+- That's all. They can't moderate, react, vote, see private channels, open group DMs or open
+  Mod tools. Server bans, kicks, mutes, slow mode, read-only channels, the filter
   and site bans all still apply to them, and server owners and mods can kick or mute them.
 - To take it away, change `CHAT_SPOKES_KEY` and redeploy.
 
 ## Testing locally
 
 ```
-npx wrangler dev --port 8787 --persist-to /tmp/chat-test --var "ALLOWED_ORIGINS:http://127.0.0.1:8080" --var CHAT_ADMIN_KEY:test-admin-key-123
+npx wrangler dev --port 8787 --persist-to /tmp/chat-test --var "ALLOWED_ORIGINS:http://127.0.0.1:8080" --var CHAT_ADMIN_KEY:test-admin-key-123 --var CHAT_SPOKES_KEY:test-spokes-key-456
 python3 -m http.server 8080          # from the games folder
 ```
 
