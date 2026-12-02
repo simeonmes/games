@@ -29,6 +29,8 @@ Files:
    - `CLOUDFLARE_ACCOUNT_ID`: the Account ID
    - `CHAT_ADMIN_KEY`: a long password you make up. It unlocks **Mod tools** on the chat page.
      Use something nobody could guess (20+ characters).
+   - `CHAT_SPOKES_KEY`: a different long password, for a **Spokesperson** (see below). The
+     deploy stops if it's missing.
 4. Go to **Actions → Deploy server (views + chat) → Run workflow**. When it finishes, the log
    shows the address, like `https://games-live.<something>.workers.dev`.
 5. In `site.js`, `views/index.html` and `chat/js/chat.js`, replace `YOUR-SUBDOMAIN` with `<something>`.
@@ -110,6 +112,17 @@ The Action redeploys by itself whenever `counter/` changes on `main`.
   in `chat.js`, so add new ones to both. The same goes for `EMOJI` (pictures and server icons).
 - Changing `CHAT_ADMIN_KEY` is fine; just enter the new one in Mod tools.
 
+**Spokesperson** (someone you trust to make announcements)
+
+- Give them `CHAT_SPOKES_KEY`. On the chat page they click **Spokesperson** (bottom left, next
+  to Mod tools) and enter it. It only works there, and the admin key doesn't work there.
+- Their panel is just a list of every server. They can open any of them without joining or an
+  invite, even locked ones, and send messages there. Their messages carry a SPOKESPERSON badge.
+- That's all. They can't moderate, react, vote, see private channels, open group DMs or open
+  Mod tools. Server bans, kicks, mutes, slow mode, read-only channels, the filter
+  and site bans all still apply to them, and server owners and mods can kick or mute them.
+- To take it away, change `CHAT_SPOKES_KEY` and redeploy.
+
 ## Chatbot (/ask)
 
 Chatbot's answers come from **Cloudflare Workers AI**, through the `[ai]` binding in
@@ -136,7 +149,7 @@ Chatbot's answers come from **Cloudflare Workers AI**, through the `[ai]` bindin
 ## Testing locally
 
 ```
-npx wrangler dev --port 8787 --persist-to /tmp/chat-test --var "ALLOWED_ORIGINS:http://127.0.0.1:8080" --var CHAT_ADMIN_KEY:test-admin-key-123
+npx wrangler dev --port 8787 --persist-to /tmp/chat-test --var "ALLOWED_ORIGINS:http://127.0.0.1:8080" --var CHAT_ADMIN_KEY:test-admin-key-123 --var CHAT_SPOKES_KEY:test-spokes-key-456
 python3 -m http.server 8080          # from the games folder
 ```
 

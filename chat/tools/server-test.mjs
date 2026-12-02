@@ -1,6 +1,6 @@
 // Drives the chat server like several players would. Needs the `ws` package where Node's
 // require can find it (for example NODE_PATH=/path/to/node_modules).
-//   cd counter && npx wrangler dev --port 8787 --persist-to /tmp/chat-test --var "ALLOWED_ORIGINS:http://127.0.0.1:8080" --var CHAT_ADMIN_KEY:test-admin-key-123
+//   cd counter && npx wrangler dev --port 8787 --persist-to /tmp/chat-test --var "ALLOWED_ORIGINS:http://127.0.0.1:8080" --var CHAT_ADMIN_KEY:test-admin-key-123 --var CHAT_SPOKES_KEY:test-spokes-key-456
 //   node chat/tools/server-test.mjs
 // Run it against a fresh wrangler state (it makes servers and bans), never against the live server.
 import { createRequire } from 'node:module';
@@ -10,6 +10,7 @@ const WebSocket = createRequire(import.meta.url)('ws');
 const HOST = '127.0.0.1:8787';
 const ORIGIN = 'http://127.0.0.1:8080';
 const KEY = 'test-admin-key-123';
+const SPK = 'test-spokes-key-456';
 const wait = ms => new Promise(r => setTimeout(r, ms));
 const rid = () => Array.from({ length: 24 }, () => 'abcdefghijklmnopqrstuvwxyz0123456789'[Math.random() * 36 | 0]).join('');
 let passed = 0;
@@ -56,6 +57,7 @@ async function person(name) {
   p.user = sock(`/chat/ws/user?uid=${p.uid}`);
   p.uh = await p.user.hello();
   p.srv = (code, join, admin) => sock(`/chat/ws/srv?code=${code}&uid=${p.uid}${join ? '&join=1' : ''}${admin ? '&admin=' + KEY : ''}`);
+  p.spk = code => sock(`/chat/ws/srv?code=${code}&uid=${p.uid}&spokes=${SPK}`);
   return p;
 }
 
@@ -435,6 +437,43 @@ await wait(700);
 bobG.send({ t: 'say', ch: h.channels[0].id, text: 'hi group' });
 ok(await amyG.next(m => m.t === 'msg' && m.m.body === 'hi group'), 'group messages arrive');
 ok((await zed.srv(gcode, true).hello())?.reason === 'notmember', "groups can't be joined with the code");
+
+console.log('Spokesperson');
+st = await post('/chat/spokes', { key: SPK });
+ok(st.data.servers.some(s => s.code === code) && !st.data.reports && !st.data.bans && st.data.enabled === undefined, 'the Spokesperson panel lists servers and nothing else');
+ok((await post('/chat/admin', { key: SPK, action: 'status' })).status === 403, "the Spokesperson key doesn't open mod tools");
+ok((await post('/chat/spokes', { key: KEY })).status === 403, "and the admin key doesn't open the Spokesperson panel");
+await post('/chat/spokes', { key: SPK, action: 'delete', code });
+st = await post('/chat/admin', { key: KEY, action: 'status' });
+ok(st.data.servers.some(s => s.code === code), "the Spokesperson panel has no actions");
+amyS.send({ t: 'lock', on: true });
+await amyS.next(m => m.t === 'srv' && m.srv.locked);
+const sam = await person('Sam');
+ok((await sock(`/chat/ws/srv?code=${code}&uid=${sam.uid}&admin=${SPK}`).hello())?.reason === 'notmember', "the Spokesperson key doesn't work as a site mod key");
+let samS = sam.spk(code);
+h = await samS.hello();
+ok(h.t === 'hello' && h.me.role === 'spokes', 'a Spokesperson can enter a locked server without joining');
+ok(h.members.find(u => u.pid === sam.pid)?.role === 'spokes', 'while visiting they show in the member list as a Spokesperson');
+ok(!h.channels.some(c => c.id === staffCh), "they can't see private channels");
+ok((await sam.user.next(m => m.t === 'servers', 400)) === null, "the server isn't added to their list");
+samS.send({ t: 'say', ch: general, text: 'hello from the site' });
+m = await amyS.next(m => m.t === 'msg' && m.m.body === 'hello from the site');
+ok(m && m.m.role === 'spokes', 'they can talk, with a Spokesperson badge');
+await wait(1300);
+samS.send({ t: 'say', ch: staffCh, text: 'sneaky' });
+ok(!(await amyS.next(m => m.t === 'msg' && m.m.body === 'sneaky', 400)), "they can't post in private channels");
+samS.send({ t: 'chan-new', name: 'sams-room' });
+ok(!(await amyS.next(m => m.t === 'channels' && m.channels.some(c => c.name === 'sams-room'), 400)), "they can't make channels");
+samS.send({ t: 'kick', pid: eve.pid, ch: general });
+ok(!(await eveS2.next(m => m.t === 'refused', 400)), "they can't kick anyone");
+samS.send({ t: 'react', id: m.m.id, e: 'up' });
+ok(!(await amyS.next(m => m.t === 'reacts', 400)), "they can't react");
+ok((await sam.spk(gcode).hello())?.reason === 'notmember', "they can't get into group DMs");
+amyS.send({ t: 'kick', pid: sam.pid, ch: general });
+ok((await samS.next(m => m.t === 'refused'))?.reason === 'kicked', 'the owner can kick a Spokesperson');
+ok((await sam.spk(code).hello())?.reason === 'kicked', 'and the kick keeps them out');
+amyS.send({ t: 'lock', on: false });
+await amyS.next(m => m.t === 'srv' && !m.srv.locked);
 bobG.send({ t: 'leave' });
 ok((await bobG.next(m => m.t === 'refused'))?.reason === 'left', 'Bob leaves the group');
 amyG.send({ t: 'leave' });

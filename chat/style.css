@@ -134,7 +134,7 @@ button { cursor: pointer; }
 #meName { font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #meStatus { font-size: 12px; }
 #meBtn .gear { color: var(--muted); font-size: 17px; }
-#modBtn { margin: 4px 6px 0; }
+#modBtn, #spokesBtn { margin: 4px 6px 0; }
 
 /* ---- avatars ---- */
 .av {
@@ -249,6 +249,7 @@ button { cursor: pointer; }
 .badge.admin { background: var(--red); color: #fff; }
 .badge.owner { background: var(--accent); color: #1a1300; }
 .badge.mod { background: var(--mod); color: #031520; }
+.badge.spokes { background: #b48cff; color: #170733; }
 .sys { color: var(--muted); font-size: 13px; font-style: italic; text-align: center; margin: 10px 0; }
 
 .sticker {

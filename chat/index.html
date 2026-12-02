@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#070a16">
 <title>Chat</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>💬</text></svg>">
-<link rel="stylesheet" href="style.css?v=4">
+<link rel="stylesheet" href="style.css?v=5">
 </head>
 <body>
 <div id="app">
@@ -44,6 +44,7 @@
         <span class="gear">⚙</span>
       </button>
       <button id="modBtn" class="link small">Mod tools</button>
+      <button id="spokesBtn" class="link small">Spokesperson</button>
     </footer>
   </aside>
 
@@ -447,9 +448,40 @@
   </div>
 </dialog>
 
+<!-- Spokesperson panel: only a list of servers to open and post in -->
+<dialog id="spokesDlg">
+  <div id="spokesLogin">
+    <h2>Spokesperson</h2>
+    <form id="spokesForm">
+      <label for="spokesKey">Spokesperson key</label>
+      <input id="spokesKey" type="password" autocomplete="current-password">
+      <p class="err" id="spokesErr"></p>
+      <div class="dlg-actions">
+        <button type="button" class="btn ghost" data-close>Cancel</button>
+        <button class="btn">Unlock</button>
+      </div>
+    </form>
+  </div>
+  <div id="spokesPanel" hidden>
+    <div class="mod-head">
+      <h2>Spokesperson</h2>
+      <div>
+        <button id="spokesRefresh" class="btn ghost">Refresh</button>
+        <button type="button" class="btn ghost" data-close>Close</button>
+      </div>
+    </div>
+    <section class="mod-sec">
+      <h3>Servers <span id="spokesCount" class="sub"></span></h3>
+      <div class="sub" style="margin-bottom:8px">Open any server to post in it. You don't join it, and you only see its public channels.</div>
+      <table class="mod-table"><thead><tr><th>Name</th><th>Members</th><th>Online</th><th></th></tr></thead><tbody id="spokesServers"></tbody></table>
+    </section>
+    <button id="spokesLock" class="link small">Forget Spokesperson key on this device</button>
+  </div>
+</dialog>
+
 <script src="js/stickers.js?v=1"></script>
 <script src="js/format.js?v=1"></script>
-<script src="js/chat.js?v=4"></script>
+<script src="js/chat.js?v=5"></script>
 <script src="../site.js" async></script>
 </body>
 </html>
