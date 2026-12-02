@@ -53,6 +53,8 @@ The Action redeploys by itself whenever `counter/` changes on `main`.
 - **Polls** (📊 button or `/poll Question | A | B`) and **slash commands**: `/roll 2d6`,
   `/flip`, `/8ball question`, and `/trivia`, where a bot asks a question and the first right
   answer in chat gets a point. Questions are in `trivia.js`; add more there.
+- **AI Chatbot:** `/ask question` posts the question, and Chatbot answers it as a reply (see
+  "Chatbot (/ask)" below).
 - **Leaderboards** (🏆): trivia points, plus best scores from Krillion, Moto X3M, Skyward,
   Idle Miner and the Celeste game. The chat page reads them from the games' own saves in the
   same browser, so they're as trustworthy as a save file: fine for friends, easy to fake.
@@ -108,12 +110,38 @@ The Action redeploys by itself whenever `counter/` changes on `main`.
   in `chat.js`, so add new ones to both. The same goes for `EMOJI` (pictures and server icons).
 - Changing `CHAT_ADMIN_KEY` is fine; just enter the new one in Mod tools.
 
+## Chatbot (/ask)
+
+Chatbot's answers come from **Cloudflare Workers AI**, through the `[ai]` binding in
+`wrangler.toml`. It's part of the same Cloudflare account, so there's no extra key or sign-up.
+
+- **Model:** `ASK_MODEL` at the top of `chat.js`. The list of models is in the Cloudflare dashboard
+  under **AI → Workers AI → Models**. Bigger models answer better but use more of the allowance.
+- **Behaviour:** `ASK_SYSTEM` in `chat.js` is the instruction the model gets before every
+  question (short answers, no links, suitable for teens, say when unsure). The model has no memory:
+  each question is answered on its own.
+- **Safety:** questions and answers both go through `filter.js`. Answers that fail are replaced
+  with "Sorry, I can't answer that one here", and links are taken out. Every answer is labelled
+  "AI answer · it can be wrong". Staff can delete Chatbot's messages like any others.
+- **Limits** (constants in `chat.js`): one question every 20 s per person, 20 per person per day,
+  and 150 a day for the whole site (`ASK_PER_DAY`). Failed answers don't count.
+- **Mod tools** has a switch to turn Chatbot off and shows how many answers were used today.
+- **Cost:** Workers AI has a free daily allowance, measured in "neurons" and reset at midnight UTC.
+  On the free Workers plan, going over doesn't cost anything; Chatbot just can't answer until the
+  reset. See how much you use in the dashboard under **AI → Workers AI**, and raise or lower
+  `ASK_PER_DAY` to match.
+- If the deploy Action fails after adding the `[ai]` binding, the Cloudflare API token may need
+  a **Workers AI** permission: edit the token in **My Profile → API Tokens** and add it.
+
 ## Testing locally
 
 ```
 npx wrangler dev --port 8787 --persist-to /tmp/chat-test --var "ALLOWED_ORIGINS:http://127.0.0.1:8080" --var CHAT_ADMIN_KEY:test-admin-key-123
 python3 -m http.server 8080          # from the games folder
 ```
+
+`wrangler dev` sends `/ask` questions to the real Workers AI, so it asks you to log in to
+Cloudflare and uses your real daily allowance.
 
 Then open http://127.0.0.1:8080/chat/?server=127.0.0.1:8787 (the `server` setting only works
 on localhost). `chat/tools/` has automated tests: `server-test.mjs` (needs the `ws` package)

@@ -511,6 +511,8 @@ button.chip:hover { border-color: var(--blue); color: var(--text); }
 .cmd-card.col { flex-direction: column; align-items: flex-start; }
 .cmd-card.win { border-color: rgba(76, 207, 134, .5); background: rgba(76, 207, 134, .1); }
 .cmd-card.trivia { border-color: rgba(111, 211, 255, .5); background: rgba(111, 211, 255, .08); }
+.cmd-card.ask { border-color: rgba(155, 231, 255, .4); background: rgba(155, 231, 255, .06); max-width: 100%; }
+.cmd-card.ask .text { margin: 0; }
 .trivia-q { font-size: 16px; }
 .cmd-ico { font-size: 18px; margin-right: 2px; }
 .msg.botmsg .name { cursor: default; }

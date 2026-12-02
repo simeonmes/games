@@ -5,6 +5,10 @@ compatibility_date = "2025-09-01"
 [vars]
 ALLOWED_ORIGINS = "https://simeonmes.github.io"
 
+# Cloudflare Workers AI, for Chatbot's /ask answers in chat (see ASK_MODEL in chat.js).
+[ai]
+binding = "AI"
+
 [[durable_objects.bindings]]
 name = "COUNTER"
 class_name = "Counter"

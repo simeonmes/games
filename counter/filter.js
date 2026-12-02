@@ -1,5 +1,6 @@
 // Chat filter. Runs on the server, so people can't get around it by editing the page.
-// checkText() returns null when a message is fine, 'link' for links, 'filter' for bad words.
+// checkText() returns null when a message is fine, 'link' for links, 'filter' for bad words;
+// checkWords() is the same without the link check.
 //
 // It catches the usual dodges: capitals, l33t (sh1t, a$$), accents, look-alike Cyrillic
 // letters, stretched letters (fuuuck), spaced or dotted letters (f u c k, f.u.c.k) and
@@ -64,6 +65,12 @@ function badWord(t) {
 
 export function checkText(raw) {
   if (LINK.test(String(raw))) return 'link';
+  return checkWords(raw);
+}
+
+// Only the word checks, without the link check. Used for Chatbot's AI answers: ordinary
+// sentences like "do it. It works" can look like a link ("it.it") to the LINK pattern.
+export function checkWords(raw) {
   const list = tokens(raw);
   for (const t of list) if (badWord(t)) return 'filter';
   // Letters typed one at a time: "f u c k", "f.u.c.k", "s-h-i-t"

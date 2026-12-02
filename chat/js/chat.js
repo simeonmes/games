@@ -46,7 +46,7 @@
     ['idleminer', 'Idle Miner', 'lifetime cash'],
     ['mountveil', 'Celeste', 'strawberries']
   ];
-  const HELP = 'Commands: /roll 2d6 · /flip · /8ball your question · /poll Question | Option | Option · /trivia (and /trivia stop)';
+  const HELP = 'Commands: /roll 2d6 · /flip · /8ball your question · /poll Question | Option | Option · /trivia (and /trivia stop) · /ask a question for the AI Chatbot';
 
   // ---------- small helpers ----------
   const $ = id => document.getElementById(id);
@@ -606,7 +606,7 @@
         break;
       case 'typing': {
         const u = srv.members.get(m.pid);
-        setTyping(srv.code + ':' + m.ch, m.pid, u ? u.name : 'Someone');
+        setTyping(srv.code + ':' + m.ch, m.pid, u ? u.name : m.name || 'Someone');
         break;
       }
       case 'sys':
@@ -676,6 +676,12 @@
       poll: () => m.detail || "That poll isn't allowed.",
       roll: () => 'Try /roll, /roll 20 or /roll 2d6 (up to 10 dice with up to 1000 sides).',
       eightball: () => 'Ask the 8-ball a question: /8ball will it rain tomorrow?',
+      ask: () => 'Ask Chatbot something: /ask why is the sky blue? (up to 300 characters)',
+      askoff: () => 'Chatbot is switched off right now.',
+      askwait: () => `Chatbot needs a breather. Ask again in ${Math.ceil((m.wait || 1000) / 1000)}s.`,
+      askmine: () => "You've used all your Chatbot questions for today. They come back at midnight UTC.",
+      askfull: () => 'Chatbot has answered all it can for today. Try again tomorrow.',
+      askerr: () => "Chatbot couldn't answer just now. Try again in a minute (it didn't count against your questions).",
       triviaon: () => "There's already a trivia question going. Answer it, or use /trivia stop.",
       triviastop: () => 'Only whoever asked, or staff, can stop the question.',
       nocmd: () => "That's not a command. " + HELP,
@@ -698,7 +704,7 @@
       if (srv) srv.muted = m.until; else S.dmMuted = m.until;
       updateComposer();
     }
-    if (['filter', 'link', 'long', 'dup', 'slow', 'nocmd', 'roll', 'eightball', 'poll'].includes(m.key)) restoreDraft();
+    if (['filter', 'link', 'long', 'dup', 'slow', 'nocmd', 'roll', 'eightball', 'poll', 'ask', 'askoff', 'askwait', 'askmine', 'askfull'].includes(m.key)) restoreDraft();
     if ($('groupDlg').open && ['notfriend', 'groupfull', 'groupsize', 'toomanygroups', 'groupsite', 'srvname'].includes(m.key)) {
       $('groupErr').textContent = (texts[m.key] || (() => ''))();
       return;
@@ -1352,6 +1358,14 @@
         box.append(el('span', 'cmd-ico', '🎉'), el('b', '', d.name), el('span', '', ` got it! The answer was "${d.a}". ${d.name} has ${d.pts} trivia point${d.pts === 1 ? '' : 's'}.`));
         return box;
       }
+      case 'ask': {
+        const box = el('div', 'cmd-card col ask');
+        box.append(el('span', 'sub', 'AI answer · it can be wrong'));
+        const t = el('div', 'text');
+        t.append(F.render(m.body));
+        box.append(t);
+        return box;
+      }
       case 'trivia-end': {
         const box = el('div', 'cmd-card');
         box.append(el('span', 'cmd-ico', '⏰'), el('span', '', `Time's up! The answer was `), el('b', '', `"${d.a}"`), el('span', '', '.'));
@@ -1436,7 +1450,7 @@
       if (m.rp && !m.rp.gone) {
         const nm = el('b', '', '@' + m.rp.name);
         nm.style.color = m.rp.color;
-        r.append(nm, el('span', '', m.rp.kind === 'text' ? F.plain(m.rp.body) : m.rp.kind === 'image' ? 'Image' : m.rp.kind === 'sticker' ? 'Sticker' : 'Message'));
+        r.append(nm, el('span', '', m.rp.kind === 'text' || m.rp.kind === 'ask' ? F.plain(m.rp.body) : m.rp.kind === 'image' ? 'Image' : m.rp.kind === 'sticker' ? 'Sticker' : 'Message'));
         r.addEventListener('click', () => jumpTo(m.reply));
       } else {
         r.append(el('span', '', 'Original message was deleted'));
@@ -2856,6 +2870,11 @@
     const itog = $('modImgToggle');
     itog.textContent = st.images ? 'Turn images off' : 'Turn images on';
     itog.onclick = () => refreshMod('images', { on: !st.images });
+    $('modAskState').textContent = st.ask ? 'on' : 'off';
+    $('modAskUse').textContent = `${st.asks || 0} of ${st.askMax || 0} answers used today (resets at midnight UTC).`;
+    const atog = $('modAskToggle');
+    atog.textContent = st.ask ? 'Turn Chatbot off' : 'Turn Chatbot on';
+    atog.onclick = () => refreshMod('ask', { on: !st.ask });
 
     const srvName = code => { const s = st.servers.find(x => x.code === code); return s ? s.name : code; };
     const reps = $('modReports');
