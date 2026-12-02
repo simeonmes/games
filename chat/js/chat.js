@@ -46,7 +46,7 @@
     ['idleminer', 'Idle Miner', 'lifetime cash'],
     ['mountveil', 'Celeste', 'strawberries']
   ];
-  const HELP = 'Commands: /roll 2d6 · /flip · /8ball your question · /poll Question | Option | Option · /trivia (and /trivia stop) · /ask a question for the AI Chatbot';
+  const HELP = 'Commands: /roll 2d6 · /flip · /8ball your question · /poll Question | Option | Option · /trivia (and /trivia stop) · /ask a question for the AI Chatbot (add an image to ask about it)';
 
   // ---------- small helpers ----------
   const $ = id => document.getElementById(id);
@@ -684,6 +684,8 @@
       askmine: () => "You've used all your Chatbot questions for today. They come back at midnight UTC.",
       askfull: () => 'Chatbot has answered all it can for today. Try again tomorrow.',
       askerr: () => "Chatbot couldn't answer just now. Try again in a minute (it didn't count against your questions).",
+      askimg: () => "Chatbot can't look at images right now. Ask without the image, or try again later.",
+      askimgerr: () => "Chatbot couldn't look at that image just now. Try again in a minute (it didn't count against your questions).",
       triviaon: () => "There's already a trivia question going. Answer it, or use /trivia stop.",
       triviastop: () => 'Only whoever asked, or staff, can stop the question.',
       nocmd: () => "That's not a command. " + HELP,
@@ -1912,6 +1914,10 @@
       if (ok) { input.value = ''; setEditing(null); updateCount(); }
       return;
     }
+    const pending = S.askImg;
+    if (pending && (S.view.kind !== 'srv' || !cur() || pending.code !== cur().code || pending.ch !== S.view.ch)) setAskImg(null);
+    else if (pending && ASK_RE.test(text)) { sendImage(pending.blob, text); return; }
+    else if (pending) { setAskImg(null); sendImage(pending.blob); }
     if (S.view.kind === 'srv') ok = sendTo(cur(), { t: 'say', ch: S.view.ch, text, reply: S.reply ? S.reply.id : undefined });
     else ok = sendTo(S.user, { t: 'dm-say', pid: S.view.dm, text });
     if (ok) {
@@ -2134,16 +2140,26 @@
     throw new Error('big');
   }
 
-  async function sendImage(file) {
+  // An image added while the message starts with /ask waits above the box (S.askImg) and is sent
+  // with the question, so Chatbot can look at it. Any other image is sent straight away.
+  const ASK_RE = /^\/ask(\s|$)/i;
+  function setAskImg(x) {
+    if (S.askImg) URL.revokeObjectURL(S.askImg.url);
+    S.askImg = x;
+    $('askImgBar').hidden = !x;
+    if (x) $('askImgThumb').src = x.url;
+  }
+  $('askImgX').addEventListener('click', () => { setAskImg(null); $('input').focus(); });
+
+  // askText: send this image with that /ask question (the image is already prepared).
+  async function sendImage(file, askText) {
     const srv = cur();
     if (!file || !srv) return;
     if (!srv.images) return notice(isGroup(srv) ? "Images can't be sent in group DMs." : 'Images are turned off right now.');
     if (S.uploading) return notice('Hang on, still sending your last image.');
     if (!srv.ready) return notice("You're not connected right now.");
     if (srv.muted > Date.now()) return notice(`You're muted until ${fmtTime(srv.muted)}.`);
-    S.uploading = true;
-    updateComposer();
-    notice('Sending image…');
+    const asking = askText != null;
     const errors = {
       type: 'Only JPG, PNG, GIF or WebP images can be sent.',
       gifbig: 'GIFs need to be under 1 MB.',
@@ -2157,19 +2173,39 @@
       closed: 'Chat is closed right now.',
       noroom: "This server doesn't exist anymore."
     };
+    if (!asking && ASK_RE.test($('input').value.trim())) {
+      try {
+        const blob = await prepareImage(file);
+        setAskImg({ blob, url: URL.createObjectURL(blob), code: srv.code, ch: S.view.ch });
+        $('input').focus();
+      } catch (err) {
+        notice(typeof errors[err.message] === 'string' ? errors[err.message] : "Couldn't read that image. Try a different one.");
+      }
+      return;
+    }
+    S.uploading = true;
+    updateComposer();
+    notice(asking ? 'Sending your question to Chatbot…' : 'Sending image…');
     try {
-      const blob = await prepareImage(file);
-      const res = await fetch(`${HTTP_BASE}/chat/img?code=${srv.code}&ch=${S.view.ch}&uid=${uid}`, {
+      const blob = asking ? file : await prepareImage(file);
+      const ask = asking ? '&ask=' + encodeURIComponent(askText) : '';
+      const res = await fetch(`${HTTP_BASE}/chat/img?code=${srv.code}&ch=${S.view.ch}&uid=${uid}${ask}`, {
         method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: blob
       });
       let data = {};
       try { data = await res.json(); } catch (e) {}
-      if (data.ok) $('notice').hidden = true;
-      else {
+      if (data.ok) {
+        $('notice').hidden = true;
+        if (asking) {
+          setAskImg(null);
+          if ($('input').value.trim() === askText) { $('input').value = ''; updateCount(); renderTyping(); }
+        }
+      } else {
         if (data.error === 'muted') srv.muted = data.until;
         if (data.error === 'off') srv.images = false;
         const e = errors[data.error];
-        notice(typeof e === 'function' ? e(data.wait) : e || "Couldn't send that image. Try again.");
+        if (!e && /^(ask|filter|link)/.test(data.error || '')) onNotice({ t: 'notice', key: data.error, wait: data.wait }, srv);
+        else notice(typeof e === 'function' ? e(data.wait) : e || "Couldn't send that image. Try again.");
       }
     } catch (err) {
       const e = errors[err.message];

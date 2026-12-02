@@ -56,8 +56,9 @@ The Action redeploys by itself whenever `counter/` changes on `main`.
 - **Polls** (📊 button or `/poll Question | A | B`) and **slash commands**: `/roll 2d6`,
   `/flip`, `/8ball question`, and `/trivia`, where a bot asks a question and the first right
   answer in chat gets a point. Questions are in `trivia.js`; add more there.
-- **AI Chatbot:** `/ask question` posts the question, and Chatbot answers it as a reply (see
-  "Chatbot (/ask)" below).
+- **AI Chatbot:** `/ask question` posts the question, and Chatbot answers it as a reply. To ask
+  about a picture, type `/ask …` first, then add an image (🖼️, paste or drag): it waits above the
+  box until you press Enter (see "Chatbot (/ask)" below).
 - **Leaderboards** (🏆): trivia points, plus best scores from Krillion, Moto X3M, Skyward,
   Idle Miner and the Celeste game. The chat page reads them from the games' own saves in the
   same browser, so they're as trustworthy as a save file: fine for friends, easy to fake.
@@ -149,7 +150,13 @@ answering with the free model.
 - Limits: one question every 20 s per person, 20 per person per day, and 150 a day for the whole
   site (`ASK_PER_DAY`). Failed answers don't count.
 
-**Cost:** Claude Haiku is about $0.0001 per answer, so 150 answers a day is roughly $0.45 a month.
+**Images:** an image added while the message starts with `/ask` is sent with the question. It's
+posted like any image (so the image rules and the images switch apply), the question replies to
+it, and Claude answers about it. `/ask` alone asks "What's in this image?". Only Claude can see
+images, so without the key, or if Claude fails, Chatbot says it can't look at images right now.
+The instructions tell it never to guess who a real person in a photo is.
+
+**Cost:** Claude Haiku is about $0.0001 per answer (about $0.0003 with an image), so 150 answers a day is roughly $0.45 a month.
 `ASK_PER_DAY` caps it; the spending limit in the Anthropic Console is the backstop. Workers AI is
 free up to a daily allowance (reset at midnight UTC).
 
