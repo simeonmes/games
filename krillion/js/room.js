@@ -440,6 +440,7 @@ const Room = (() => {
         <div class="codehead">Room code</div>
         <div class="code-big" aria-label="Room code ${code.split("").join(" ")}">${code.split("").map(ch => `<span>${ch}</span>`).join("")}</div>
         <button class="nbtn wide" id="copyLink">Copy invite link</button>
+        <button class="nbtn wide" id="chatShare">Share to chat</button>
         <div class="plisthead"><span>Divers</span><span>${view.players.length}/${MAX_PLAYERS}</span></div>
         <ul class="plist">${view.players.map(p => `
           <li><i class="pdot done" style="--c:${p.color}"></i><span class="pn">${esc(p.name)}</span>
@@ -453,6 +454,8 @@ const Room = (() => {
         <button class="nbtn wide" id="leave">Leave room</button>
       </div>`;
     $("#copyLink").addEventListener("click", () => copyInvite());
+    // Opens chat in a new tab (so this room stays open) with a "send this invite to…" picker.
+    $("#chatShare").addEventListener("click", () => { Sound.play("tap"); window.open("../chat/index.html?share=krillion:" + encodeURIComponent(code), "_blank"); });
     $("#leave").addEventListener("click", () => { Sound.play("tap"); leave(); });
     if (isHost) $("#start").addEventListener("click", () => { Sound.play("ping"); hostStart(); });
   }

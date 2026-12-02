@@ -1,11 +1,14 @@
 'use strict';
-// Chat page, set up like Discord: servers (joined with a 6-character code) with text channels,
-// a member list, roles, replies, reactions and DMs. Talks to the chat server in counter/chat.js
-// (the same Cloudflare Worker as the view counter). Every rule is enforced there; this page only
-// shows things and sends what you type.
+// Chat page, set up like Discord: servers (joined with a 6-character code) with channels,
+// categories, custom roles and private channels; friends, DMs and group DMs; replies,
+// reactions, pins, search, polls, slash commands, a trivia bot, game invites, "Playing …"
+// status and leaderboards from the site's games.
 //
-// Connections: one to your own profile (server list, DMs, blocks) and one to each server you're
-// in, so unread badges and who's online stay live everywhere without asking the server.
+// Talks to the chat server in counter/chat.js (the same Cloudflare Worker as the view counter).
+// Every rule is enforced there; this page only shows things and sends what you type.
+//
+// Connections: one to your own profile (server list, friends, DMs) and one to each server and
+// group DM you're in, so unread badges and who's online stay live everywhere.
 
 (() => {
   const SERVER = 'games-live.simeonmeseret18.workers.dev';
@@ -21,13 +24,29 @@
   const CODE_RE = /^[A-HJ-NP-Z2-9]{6}$/;
   const UID_RE = /^[a-z0-9]{16,40}$/;
   const STICKERS = new Map((window.STICKERS || []).map(s => [s.id, s]));
+  const F = window.ChatFormat;
   // Keep in step with EMOJI, COLORS and REACTS in counter/chat.js.
   const EMOJI = ['🎮', '👾', '🐱', '🐶', '🦊', '🐸', '🐼', '🦄', '🐲', '🐙', '🦈', '🐝', '🍕', '🍩', '🌮', '🍉', '⚽', '🏀', '🏈', '🎸', '🎧', '🎨', '📚', '🚀', '🌙', '⭐', '🔥', '🌈', '💎', '👑', '🤖', '👻', '💀', '🎃', '🍀', '🌊', '⚡', '❄️', '🍔', '🧃'];
   const COLORS = ['#ff8a80', '#ffb74d', '#ffd54f', '#aed581', '#4dd0e1', '#64b5f6', '#a5b4ff', '#ce93d8', '#f48fb1', '#80cbc4', '#e6c39a', '#9be7ff'];
+  const ROLE_COLORS = ['#ff5d6c', '#ff9a3c', '#ffc53d', '#4ccf86', '#2ec4b6', '#6fd3ff', '#4f8cff', '#a5b4ff', '#c77dff', '#ff7ab6', '#e6c39a', '#c9d1e8'];
   const REACTS = [['up', '👍'], ['heart', '❤️'], ['lol', '😂'], ['wow', '😮'], ['sad', '😢'], ['fire', '🔥'], ['skull', '💀'], ['eyes', '👀']];
-  const REACT_E = new Map(REACTS);
-  const RANK = { admin: 4, owner: 3, mod: 2, '': 1 };
-  const BADGE = { admin: ['admin', 'SITE MOD'], owner: ['owner', 'OWNER'], mod: ['mod', 'MOD'] };
+  const P = { CHANNELS: 1, MESSAGES: 2, MEMBERS: 4, ROLES: 8, SERVER: 16 };
+  const STATUS = { online: ['Online', 'on'], away: ['Away', 'away'], dnd: ['Do not disturb', 'dnd'] };
+  // Game folders → names on the site, for "Playing …".
+  const GAME_NAMES = { 'rocket-league': 'Sideswipe', 'brawl-arena': 'Brawl Arena', 'mount-veil': 'Celeste', 'moto-x3m': 'Moto X3M', 'skyward': 'Skyward', 'idle-miner': 'Idle Miner', 'pack-rips': 'Pack Rips', 'krillion': 'Krillion', 'squint': 'Squint' };
+  const INVITE_GAMES = {
+    squint: { name: 'Squint', thumb: '../squint/thumb.jpg', url: c => `../squint/index.html?room=${c}` },
+    krillion: { name: 'Krillion', thumb: '../krillion/thumb.jpg', url: c => `../krillion/index.html?room=${c}` }
+  };
+  const BOARDS = [
+    ['trivia', 'Trivia', 'points'],
+    ['krillion', 'Krillion', 'best dive'],
+    ['motox3m', 'Moto X3M', 'stars'],
+    ['skyward', 'Skyward', 'metres climbed'],
+    ['idleminer', 'Idle Miner', 'lifetime cash'],
+    ['mountveil', 'Celeste', 'strawberries']
+  ];
+  const HELP = 'Commands: /roll 2d6 · /flip · /8ball your question · /poll Question | Option | Option · /trivia (and /trivia stop)';
 
   // ---------- small helpers ----------
   const $ = id => document.getElementById(id);
@@ -56,7 +75,8 @@
     if (s < 86400) return Math.round(s / 3600) + ' h ago';
     return Math.round(s / 86400) + ' d ago';
   };
-  const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
+  const fmtNum = n => n >= 1e9 ? (n / 1e9).toFixed(1) + 'B' : n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e4 ? (n / 1e3).toFixed(1) + 'k' : String(n);
+  const parse = s => { try { return JSON.parse(s); } catch (e) { return {}; } };
 
   function newUid() {
     const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
@@ -64,39 +84,50 @@
   }
   let uid = load('chat-uid', null);
   if (!UID_RE.test(uid || '')) save('chat-uid', uid = newUid());
-  // Left over from the old chat with rooms.
   try { localStorage.removeItem('chat-rooms'); } catch (e) {}
 
   // ---------- state ----------
   const S = {
-    me: null,                         // your profile: { pid, name, color, avatar }
+    me: null,                         // your profile
     user: sock(),                     // connection to your own profile
-    servers: new Map(),               // code → server state (see newServer)
-    order: [],                        // server codes in the order you joined them
-    dms: new Map(),                   // pid → { pid, name, color, avatar, last, unread }
+    servers: new Map(),               // code → server or group state (see newServer)
+    order: [],                        // codes in the order you joined them
+    dms: new Map(),                   // pid → DM conversation
     blocked: new Map(),               // pid → name
-    view: { kind: 'home', code: null, ch: null, dm: null },
+    friends: new Map(),               // pid → friend
+    requests: [],                     // friend requests, in and out
+    view: { kind: 'home', code: null, ch: null, dm: null, friends: false },
     list: [],                         // the messages on screen
-    more: false,
+    more: false,                      // older messages exist
+    newer: false,                     // newer messages exist (after jumping back)
+    atEnd: true,                      // showing the latest messages
     loadingOlder: false,
-    reply: null,                      // message being replied to
-    editing: null,                    // message being edited
+    loadingNewer: false,
+    reply: null,
+    editing: null,
     typing: new Map(),                // view key → Map(pid → { name, ts })
     dmMuted: 0,
     adminKey: sload('chat-admin'),
     uploading: false,
     lastSent: 0,
     pendingGo: null,
-    banner: null
+    pendingJump: null,
+    pendingInvite: null,
+    banner: null,
+    notify: load('chat-notify', { sound: true, desktop: false }),
+    mutedSrv: new Set(load('chat-muted', [])),
+    collapsed: new Set(load('chat-collapsed', [])),
+    lb: null,
+    lbTab: 'trivia'
   };
 
   function sock() { return { ws: null, ready: false, retries: 0, timer: 0, ping: 0, refused: false }; }
 
-  function newServer(code, name, icon) {
+  function newServer(code, name, icon, kind) {
     const srv = Object.assign(sock(), {
-      code, name: name || code, icon: icon || '', joining: false, viewOnly: false,
-      info: null, me: null, channels: [], members: new Map(), reads: {}, mentions: {},
-      muted: 0, images: true, problem: null
+      code, name: name || code, icon: icon || '', kind: kind || 'server', joining: false, viewOnly: false,
+      info: null, me: null, channels: [], cats: [], roles: [], members: new Map(), reads: {}, mentions: {},
+      muted: 0, images: true, problem: null, trivia: null
     });
     srv.reconnect = () => connectServer(srv);
     srv.onDown = () => { if (isView(srv)) { renderStatus(); updateComposer(); } };
@@ -106,13 +137,41 @@
 
   const cur = () => S.view.kind === 'srv' ? S.servers.get(S.view.code) : null;
   const isView = srv => S.view.kind === 'srv' && S.view.code === srv.code;
+  const isGroup = srv => !!srv && srv.kind === 'group';
   const curChannel = () => { const srv = cur(); return srv ? srv.channels.find(c => c.id === S.view.ch) : null; };
   const myRole = srv => (srv && srv.me && srv.me.role) || '';
-  const rankOf = role => RANK[role] || 1;
-  const isMod = srv => rankOf(myRole(srv)) >= RANK.mod;
-  const isOwner = srv => rankOf(myRole(srv)) >= RANK.owner;
   const viewKey = () => S.view.kind === 'srv' ? S.view.code + ':' + S.view.ch : S.view.dm ? 'dm:' + S.view.dm : '';
   const adminQ = () => S.adminKey ? '&admin=' + encodeURIComponent(S.adminKey) : '';
+
+  // ---------- roles and permissions (the server checks all of this again) ----------
+  const roleById = (srv, id) => srv.roles.find(r => r.id === id);
+  function topRole(srv, u) {
+    if (!srv || !u || !u.roles) return null;
+    let best = null;
+    for (const id of u.roles) { const r = roleById(srv, id); if (r && (!best || r.pos > best.pos)) best = r; }
+    return best;
+  }
+  function levelOf(srv, u) {
+    if (!u) return 0;
+    if (u.role === 'admin') return 1e7;
+    if (u.role === 'owner') return 1e6;
+    const t = topRole(srv, u);
+    return t ? t.pos + 1000 : 0;
+  }
+  const meIn = srv => srv && S.me && (srv.members.get(S.me.pid) || srv.me);
+  function myPerms(srv) {
+    if (!srv) return 0;
+    const r = myRole(srv);
+    if (r === 'owner' || r === 'admin') return 31;
+    const me = meIn(srv);
+    let p = 0;
+    for (const id of (me && me.roles) || []) { const role = roleById(srv, id); if (role) p |= role.perms; }
+    return p;
+  }
+  const can = (srv, perm) => !!(myPerms(srv) & perm);
+  const isStaff = srv => myPerms(srv) !== 0;
+  const isOwner = srv => myRole(srv) === 'owner' || myRole(srv) === 'admin';
+  const outranks = (srv, u) => levelOf(srv, meIn(srv)) > levelOf(srv, u);
 
   // ---------- connections ----------
   function openSock(h, url, onMsg) {
@@ -158,8 +217,6 @@
     if (h && h.ws && h.ws.readyState === 1) { h.ws.send(JSON.stringify(obj)); return true; }
     return false;
   };
-  // Sends to whatever is on screen: the open server, or your profile for DMs.
-  const sendView = obj => S.view.kind === 'srv' ? sendTo(cur(), obj) : sendTo(S.user, obj);
 
   S.user.reconnect = connectUser;
   S.user.onDown = () => { renderMe(); renderStatus(); updateComposer(); };
@@ -186,6 +243,56 @@
     for (const srv of S.servers.values()) { srv.retries = 0; srv.problem = null; connectServer(srv); }
   }
 
+  // ---------- best scores from the games' own saves (same website, so this page can read them) ----------
+  function readScores() {
+    const get = k => { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch (e) { return null; } };
+    const s = {};
+    const kr = get('krillion.v1');
+    if (kr) s.krillion = Math.max(kr.bestClassic || 0, kr.bestDaily || 0, kr.bestInfinite || 0, kr.bestNoillirk || 0);
+    const mx = get('motox3m-fan-v1');
+    if (mx && mx.levels) s.motox3m = Object.values(mx.levels).reduce((a, l) => a + ((l && l.stars) || 0), 0);
+    const sk = get('skyward.save.v1');
+    if (sk) s.skyward = Math.floor(sk.best || 0);
+    const im = get('idleminer-fan-v1');
+    if (im && im.mine) s.idleminer = Math.floor(im.mine.lifetime || 0);
+    const mv = get('mountVeil.save.v1');
+    if (mv && Array.isArray(mv.collected)) s.mountveil = mv.collected.length;
+    for (const k of Object.keys(s)) if (!(s[k] > 0)) delete s[k];
+    return s;
+  }
+  const sendScores = () => { if (S.me) sendTo(S.user, { t: 'scores', s: readScores() }); };
+
+  // ---------- notifications ----------
+  let audio = null;
+  function beep() {
+    try {
+      audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+      const t = audio.currentTime;
+      [880, 1320].forEach((f, i) => {
+        const o = audio.createOscillator(), g = audio.createGain();
+        o.frequency.value = f;
+        o.type = 'sine';
+        g.gain.setValueAtTime(0.0001, t + i * 0.09);
+        g.gain.exponentialRampToValueAtTime(0.12, t + i * 0.09 + 0.01);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + i * 0.09 + 0.18);
+        o.connect(g).connect(audio.destination);
+        o.start(t + i * 0.09);
+        o.stop(t + i * 0.09 + 0.2);
+      });
+    } catch (e) {}
+  }
+  function notify(title, body, open) {
+    if (!S.me || S.me.status === 'dnd') return;
+    if (S.notify.sound) beep();
+    if (S.notify.desktop && document.visibilityState !== 'visible' && 'Notification' in window && Notification.permission === 'granted') {
+      try {
+        const n = new Notification(title, { body: body.slice(0, 120), tag: 'games-chat' });
+        n.onclick = () => { window.focus(); open(); n.close(); };
+      } catch (e) {}
+    }
+  }
+  const msgPreview = m => m.kind === 'text' ? F.plain(m.body) : m.kind === 'image' ? 'sent an image' : m.kind === 'sticker' ? 'sent a sticker' : m.kind === 'invite' ? 'sent a game invite' : m.kind === 'poll' ? 'made a poll' : 'sent a message';
+
   // ---------- your profile connection ----------
   function handleUser(m) {
     switch (m.t) {
@@ -195,22 +302,17 @@
         S.me = m.me;
         setBlocked(m.blocked);
         setDms(m.dms);
+        setFriends(m);
         if (S.banner === 'user') hideBanner();
-        if (!S.me) {
-          openProfile(true);
-        } else {
-          syncServers(m.servers);
-          start();
-        }
+        if (!S.me) openProfile(true);
+        else { syncServers(m.servers); start(); sendScores(); }
         renderAll();
         break;
       case 'me': {
         const first = !S.me;
         S.me = m.me;
         renderMe();
-        if (first) { start(); }
-        // Servers show your name and picture from when you connected, so reconnect to update them.
-        for (const srv of S.servers.values()) { srv.retries = 0; connectServer(srv); }
+        if (first) { start(); sendScores(); }
         break;
       }
       case 'servers': {
@@ -229,7 +331,8 @@
       case 'dm': {
         if (m.conv) S.dms.set(m.pid, m.conv);
         clearTyping('dm:' + m.pid, m.m.mine ? S.me.pid : m.pid);
-        if (S.view.kind === 'home' && S.view.dm === m.pid) {
+        const viewing = S.view.kind === 'home' && S.view.dm === m.pid;
+        if (viewing) {
           const stick = nearBottom();
           const msg = dmMsg(m.pid, m.m);
           S.list.push(msg);
@@ -237,11 +340,15 @@
           if (stick || m.m.mine) scrollDown(); else $('newMsgs').hidden = false;
           markRead();
         }
+        if (!m.m.mine && (!viewing || document.visibilityState !== 'visible')) {
+          const c = S.dms.get(m.pid);
+          notify(c ? c.name : 'New message', msgPreview(m.m), () => goHome(m.pid));
+        }
         renderRail(); renderSide(); renderTitle();
         break;
       }
       case 'dm-hist':
-        if (S.view.kind === 'home' && S.view.dm === m.pid) gotHistory(m.msgs.map(x => dmMsg(m.pid, x)), m.more, m.before);
+        if (S.view.kind === 'home' && S.view.dm === m.pid) gotHistory(m.msgs.map(x => dmMsg(m.pid, x)), { more: m.more, before: m.before });
         break;
       case 'dm-edit':
         if (S.view.kind === 'home' && S.view.dm === m.pid) {
@@ -261,7 +368,28 @@
         break;
       }
       case 'dm-opened':
+        if (S.pendingInvite && S.pendingInvite.pid === m.pid) {
+          const inv = S.pendingInvite;
+          S.pendingInvite = null;
+          sendTo(S.user, { t: 'dm-invite', pid: m.pid, game: inv.game, code: inv.code });
+          toast('Invite sent');
+        }
         goHome(m.pid);
+        break;
+      case 'friends':
+        setFriends(m);
+        renderRail(); renderSide(); renderTitle();
+        if (S.view.friends) renderFriends();
+        break;
+      case 'friend-online': {
+        const f = S.friends.get(m.pid);
+        if (f) { f.online = m.on; if (S.view.friends) renderFriends(); }
+        break;
+      }
+      case 'group-made':
+        S.pendingGo = m.code;
+        if (!S.servers.has(m.code)) connectServer(newServer(m.code, 'Group', '👥', 'group'));
+        else if (S.servers.get(m.code).ready) { S.pendingGo = null; go(m.code); }
         break;
       case 'blocked':
         setBlocked(m.list);
@@ -279,21 +407,27 @@
   }
 
   function setBlocked(list) { S.blocked = new Map((list || []).map(b => [b.pid, b.name])); }
-  function setDms(list) { S.dms = new Map((list || []).map(c => [c.pid, c])); }
+  function setDms(list) { S.dms = new Map((list || []).filter(Boolean).map(c => [c.pid, c])); }
+  function setFriends(m) {
+    if (m.friends) S.friends = new Map(m.friends.map(f => [f.pid, f]));
+    if (m.requests) S.requests = m.requests;
+  }
 
-  // Makes the open connections match your list of servers.
+  // Makes the open connections match your list of servers and groups.
   function syncServers(list) {
     S.order = list.map(s => s.code);
     for (const s of list) {
       let srv = S.servers.get(s.code);
-      if (!srv) { srv = newServer(s.code, s.name, s.icon); connectServer(srv); }
+      if (!srv) { srv = newServer(s.code, s.name, s.icon, s.kind); connectServer(srv); }
       srv.viewOnly = false;
+      srv.kind = s.kind || srv.kind;
       if (!srv.info) { srv.name = s.name; srv.icon = s.icon; }
     }
     for (const [code, srv] of S.servers) {
-      if (!S.order.includes(code) && !srv.joining && !srv.viewOnly) dropServer(code);
+      if (!S.order.includes(code) && !srv.joining && !srv.viewOnly && S.pendingGo !== code) dropServer(code);
     }
     renderRail();
+    renderSide();
     if (S.view.kind === 'home' && !S.view.dm) renderAll();
   }
 
@@ -305,10 +439,11 @@
     for (const k of [...S.typing.keys()]) if (k.startsWith(code + ':')) S.typing.delete(k);
     if (S.view.kind === 'srv' && S.view.code === code) goHome();
     renderRail();
+    renderSide();
     renderTitle();
   }
 
-  // ---------- server connections ----------
+  // ---------- server and group connections ----------
   function handleSrv(srv, m) {
     switch (m.t) {
       case 'hello': {
@@ -319,14 +454,20 @@
         srv.info = m.srv;
         srv.name = m.srv.name;
         srv.icon = m.srv.icon;
+        srv.kind = m.srv.kind || 'server';
         srv.me = m.me;
         srv.channels = m.channels;
+        srv.cats = m.cats || [];
+        srv.roles = m.roles || [];
         srv.members = new Map(m.members.map(u => [u.pid, u]));
         srv.reads = m.reads || {};
         srv.muted = m.muted || 0;
         srv.images = m.images !== false;
+        srv.trivia = m.trivia;
         renderRail();
+        renderSide();
         renderTitle();
+        if ($('shareDlg').open) renderShare();
         if (S.pendingGo === srv.code) {
           S.pendingGo = null;
           if ($('addDlg').open) $('addDlg').close();
@@ -343,6 +484,7 @@
       }
       case 'channels': {
         srv.channels = m.channels;
+        srv.cats = m.cats || srv.cats;
         if (isView(srv)) {
           if (!srv.channels.some(c => c.id === S.view.ch)) go(srv.code);
           else { renderSide(); renderHead(); updateComposer(); }
@@ -350,15 +492,30 @@
         renderRail();
         break;
       }
+      case 'roles':
+        srv.roles = m.roles;
+        if (isView(srv)) { renderSide(); renderMembers(); renderHead(); updateComposer(); renderLog(true); }
+        if ($('srvDlg').open && isView(srv)) renderRoles();
+        break;
+      case 'role-made':
+        if ($('srvDlg').open) toast('Role made. Give it to people from their name in the member list.');
+        break;
       case 'srv':
         srv.info = m.srv; srv.name = m.srv.name; srv.icon = m.srv.icon;
-        renderRail();
-        if (isView(srv)) { renderSide(); renderHead(); }
+        renderRail(); renderSide();
+        if (isView(srv)) renderHead();
         break;
-      case 'member':
+      case 'member': {
+        const had = srv.members.get(m.u.pid);
         srv.members.set(m.u.pid, m.u);
-        if (isView(srv)) renderMembers();
+        if (S.me && m.u.pid === S.me.pid && srv.me) srv.me.roles = m.u.roles;
+        if (isView(srv)) {
+          renderMembers();
+          // Your own roles changed what you're allowed to do.
+          if (S.me && m.u.pid === S.me.pid && (!had || String(had.roles) !== String(m.u.roles))) { renderSide(); renderHead(); updateComposer(); renderLog(true); }
+        }
         break;
+      }
       case 'presence': {
         const u = srv.members.get(m.pid);
         if (u) { u.online = m.online; if (isView(srv)) renderMembers(); }
@@ -379,22 +536,29 @@
         clearTyping(srv.code + ':' + msg.ch, msg.pid);
         const mine = S.me && msg.pid === S.me.pid;
         if (mine) srv.reads[msg.ch] = Math.max(srv.reads[msg.ch] || 0, msg.id);
-        if (isView(srv) && S.view.ch === msg.ch) {
+        const viewing = isView(srv) && S.view.ch === msg.ch;
+        if (viewing && S.atEnd) {
           const stick = nearBottom();
           S.list.push(msg);
           appendMsg(msg);
           if (stick || mine) scrollDown(); else $('newMsgs').hidden = false;
           markRead();
-        } else if (!mine && mentionsMe(msg)) {
-          srv.mentions[msg.ch] = (srv.mentions[msg.ch] || 0) + 1;
+        } else if (viewing && mine) {
+          // You sent something while looking at older messages: jump back to the present.
+          requestHistory();
+        }
+        const pings = !mine && (isGroup(srv) ? msg.kind !== 'join' : mentionsMe(msg));
+        if (!mine && !viewing && pings) srv.mentions[msg.ch] = (srv.mentions[msg.ch] || 0) + 1;
+        if (pings && !S.mutedSrv.has(srv.code) && (!viewing || document.visibilityState !== 'visible')) {
+          notify(isGroup(srv) ? srv.name : `${msg.name} in ${srv.name}`, (isGroup(srv) ? msg.name + ': ' : '') + msgPreview(msg), () => go(srv.code, msg.ch));
         }
         renderRail();
-        if (isView(srv)) renderSide();
+        renderSide();
         renderTitle();
         break;
       }
       case 'hist':
-        if (isView(srv) && S.view.ch === m.ch) gotHistory(m.msgs, m.more, m.before);
+        if (isView(srv) && S.view.ch === m.ch) gotHistory(m.msgs, m);
         break;
       case 'edit':
         if (isView(srv)) {
@@ -407,17 +571,38 @@
           const gone = new Set(m.ids);
           const before = S.list.length;
           S.list = S.list.filter(x => x.sys || !gone.has(x.id));
-          for (const x of S.list) if (x.reply && gone.has(x.reply)) x.rp = { gone: true };
-          if (S.list.length !== before || S.list.some(x => x.reply && gone.has(x.reply))) renderLog(true);
+          let touched = S.list.length !== before;
+          for (const x of S.list) if (x.reply && gone.has(x.reply) && !(x.rp && x.rp.gone)) { x.rp = { gone: true }; touched = true; }
+          if (touched) renderLog(true);
           if (S.reply && gone.has(S.reply.id)) setReply(null);
           if (S.editing && gone.has(S.editing.id)) setEditing(null);
         }
         break;
       case 'reacts':
+      case 'votes':
+      case 'pin':
         if (isView(srv)) {
           const msg = S.list.find(x => x.id === m.id);
-          if (msg) { msg.r = m.r; replaceMsg(msg); }
+          if (msg) {
+            if (m.t === 'reacts') msg.r = m.r;
+            else if (m.t === 'votes') msg.v = m.v;
+            else msg.pinned = m.on;
+            replaceMsg(msg);
+          }
         }
+        break;
+      case 'pins':
+        if (isView(srv)) renderList('pins', m.msgs);
+        break;
+      case 'search':
+        if (isView(srv)) renderList('search', m.msgs, m.q);
+        break;
+      case 'lb':
+        S.lb = m;
+        renderLb();
+        break;
+      case 'trivia':
+        srv.trivia = m.on ? m.ch : null;
         break;
       case 'typing': {
         const u = srv.members.get(m.pid);
@@ -425,7 +610,7 @@
         break;
       }
       case 'sys':
-        if (isView(srv) && (S.view.ch === m.ch || !m.ch)) {
+        if (isView(srv) && (S.view.ch === m.ch || !m.ch) && S.atEnd) {
           const stick = nearBottom();
           const x = { sys: true, text: m.text, ts: m.ts };
           S.list.push(x);
@@ -460,7 +645,14 @@
 
   function pickChannel(srv) {
     const saved = load('chat-ch-' + srv.code, null);
-    return srv.channels.some(c => c.id === saved) ? saved : (srv.channels[0] || {}).id;
+    return srv.channels.some(c => c.id === saved) ? saved : (orderedChannels(srv)[0] || {}).id;
+  }
+
+  // Channels in sidebar order: ones without a category first, then each category in turn.
+  function orderedChannels(srv) {
+    const out = srv.channels.filter(c => !c.cat || !srv.cats.some(k => k.id === c.cat));
+    for (const k of srv.cats) out.push(...srv.channels.filter(c => c.cat === k.id));
+    return out;
   }
 
   // ---------- notices and refusals ----------
@@ -471,13 +663,33 @@
       dup: () => "You've already said that. Try something new.",
       filter: () => 'That message was blocked by the filter.',
       link: () => "Links aren't allowed in chat.",
-      reported: () => 'Thanks. The mods can see your report.',
-      readonly: () => 'Only mods can post in this channel.',
+      reported: () => 'Thanks. The site mods can see your report.',
+      readonly: () => 'Only staff can post in this channel.',
       maxchan: () => 'A server can have at most 15 channels.',
+      maxcat: () => 'A server can have at most 8 categories.',
+      maxroles: () => 'A server can have at most 15 roles.',
+      maxpins: () => 'A channel can have at most 50 pinned messages. Unpin one first.',
       channame: () => m.detail || "That channel name isn't allowed.",
-      srvname: () => m.detail || "That server name isn't allowed.",
-      nodm: () => "You can't message them. You need to share a server, and they may have blocked you.",
+      catname: () => m.detail || "That category name isn't allowed.",
+      rolename: () => m.detail || "That role name isn't allowed.",
+      srvname: () => m.detail || "That name isn't allowed.",
+      poll: () => m.detail || "That poll isn't allowed.",
+      roll: () => 'Try /roll, /roll 20 or /roll 2d6 (up to 10 dice with up to 1000 sides).',
+      eightball: () => 'Ask the 8-ball a question: /8ball will it rain tomorrow?',
+      triviaon: () => "There's already a trivia question going. Answer it, or use /trivia stop.",
+      triviastop: () => 'Only whoever asked, or staff, can stop the question.',
+      nocmd: () => "That's not a command. " + HELP,
+      help: () => HELP,
+      nodm: () => "You can't message them. You need to be friends or share a server, and they may have blocked you.",
       youblocked: () => "You've blocked them. Unblock them first (Profile → Blocked people).",
+      nofriend: () => "You can't send them a friend request. You need to share a server, and they may have blocked you.",
+      friendsfull: () => 'Friend lists can have at most 50 people.',
+      friendsent: () => 'Friend request sent.',
+      notfriend: () => 'You can only add friends to group DMs.',
+      groupfull: () => 'Group DMs can have at most 10 people.',
+      groupsize: () => 'Pick 1 to 9 friends for a group DM.',
+      toomanygroups: () => 'That would be more than 20 group DMs for someone. They need to leave one first.',
+      groupsite: () => 'There are too many group DMs on the site right now. Try again later.',
       muted: () => m.auto
         ? `Whoa, that's a lot of messages. You're muted until ${fmtTime(m.until)}.`
         : `You're muted until ${fmtTime(m.until)}.`
@@ -486,14 +698,17 @@
       if (srv) srv.muted = m.until; else S.dmMuted = m.until;
       updateComposer();
     }
-    if (['filter', 'link', 'long', 'dup', 'slow'].includes(m.key)) restoreDraft();
+    if (['filter', 'link', 'long', 'dup', 'slow', 'nocmd', 'roll', 'eightball', 'poll'].includes(m.key)) restoreDraft();
+    if ($('groupDlg').open && ['notfriend', 'groupfull', 'groupsize', 'toomanygroups', 'groupsite', 'srvname'].includes(m.key)) {
+      $('groupErr').textContent = (texts[m.key] || (() => ''))();
+      return;
+    }
     notice((texts[m.key] || (() => 'Something went wrong.'))());
   }
 
   function onRefused(m, srv) {
     const retry = h => ({ label: 'Try again', fn: () => { h.retries = 0; h.reconnect(); hideBanner(); } });
     if (!srv) {
-      // Your profile connection.
       if (m.reason === 'closed') showBanner('Chat is closed right now. Check back later.', [retry(S.user)], '', 'user');
       else if (m.reason === 'banned') { showBanner("You've been banned from chat.", [], '', 'user'); for (const s of S.servers.values()) closeSock(s); }
       else if (m.reason === 'replaced') showBanner('Chat is open in too many tabs, so this one was disconnected.', [{ label: 'Use chat here', fn: () => { hideBanner(); reconnectAll(); } }], 'info', 'user');
@@ -501,26 +716,21 @@
       renderStatus();
       return;
     }
-    const name = srv.name && srv.name !== srv.code ? srv.name : 'That server';
+    const name = srv.name && srv.name !== srv.code ? srv.name : isGroup(srv) ? 'That group' : 'That server';
     const wasJoining = srv.joining;
     const drop = text => {
-      if (wasJoining || srv.viewOnly || !S.order.includes(srv.code)) {
-        dropServer(srv.code);
-        if (wasJoining) { const err = $('joinErr'); if ($('addDlg').open && err) err.textContent = text; else notice(text); }
-        else notice(text);
-      } else {
-        srv.problem = text;
-        dropServer(srv.code);
-        toast(text);
-      }
+      dropServer(srv.code);
+      if (wasJoining && $('addDlg').open) $('joinErr').textContent = text;
+      else if (wasJoining) notice(text);
+      else toast(text);
     };
     switch (m.reason) {
       case 'noroom': return drop(wasJoining ? 'No server has that code. Check it and try again.' : `${name} doesn't exist anymore.`);
       case 'deleted': return drop(`${name} was deleted.`);
       case 'expired': return drop(`${name} was deleted after 30 days without anyone using it.`);
-      case 'notmember': return drop(`You're not in ${name} anymore.`);
+      case 'notmember': return drop(wasJoining ? 'That code is for a group DM. Ask someone in it to add you.' : `You're not in ${name} anymore.`);
       case 'left': return dropServer(srv.code);
-      case 'kicked': return drop(`You were kicked from ${name}.` + (m.until ? ` You can rejoin after ${fmtTime(m.until)}.` : ''));
+      case 'kicked': return drop(isGroup(srv) ? `You were removed from ${name}.` : `You were kicked from ${name}.` + (m.until ? ` You can rejoin after ${fmtTime(m.until)}.` : ''));
       case 'sbanned': return drop(`You're banned from ${name}.`);
       case 'locked': return drop(`${name} is locked, so nobody new can join right now.`);
       case 'full': return drop(`${name} is full (100 members).`);
@@ -535,7 +745,7 @@
         return;
       case 'replaced':
         srv.problem = 'Open in too many tabs.';
-        if (isView(srv)) showBanner('This server is open in too many tabs, so this one was disconnected.', [{ label: 'Use it here', fn: () => { hideBanner(); srv.retries = 0; connectServer(srv); } }], 'info', srv.code);
+        if (isView(srv)) showBanner('This is open in too many tabs, so this one was disconnected.', [{ label: 'Use it here', fn: () => { hideBanner(); srv.retries = 0; connectServer(srv); } }], 'info', srv.code);
         return;
       default:
         if (isView(srv)) showBanner('Something went wrong connecting.', [retry(srv)], '', srv.code);
@@ -543,61 +753,89 @@
   }
 
   // ---------- navigation ----------
-  function go(code, ch) {
+  function go(code, ch, around) {
     const srv = S.servers.get(code);
     if (!srv) return goHome();
-    S.view = { kind: 'srv', code, ch: ch || (srv.ready ? pickChannel(srv) : load('chat-ch-' + code, null)), dm: null };
+    S.view = { kind: 'srv', code, ch: ch || (srv.ready ? pickChannel(srv) : load('chat-ch-' + code, null)), dm: null, friends: false };
     if (S.view.ch) save('chat-ch-' + code, S.view.ch);
     save('chat-last', { kind: 'srv', code });
+    S.pendingJump = around || null;
     resetView();
-    if (srv.ready) requestHistory();
+    if (srv.ready) requestHistory(around);
     else if (srv.problem) showBanner(srv.problem, [{ label: 'Try again', fn: () => { srv.retries = 0; srv.problem = null; connectServer(srv); hideBanner(); } }], '', code);
   }
 
   function goHome(dm) {
-    S.view = { kind: 'home', code: null, ch: null, dm: dm || null };
+    S.view = { kind: 'home', code: null, ch: null, dm: dm || null, friends: false };
     save('chat-last', { kind: 'home', dm: dm || null });
     resetView();
-    if (dm) {
-      if (!sendTo(S.user, { t: 'dm-hist', pid: dm })) showEmptyLog('Connecting…');
-    }
+    if (dm && !sendTo(S.user, { t: 'dm-hist', pid: dm })) showEmptyLog('Connecting…');
+  }
+
+  function goFriends() {
+    S.view = { kind: 'home', code: null, ch: null, dm: null, friends: true };
+    resetView();
   }
 
   function resetView() {
     S.list = [];
-    S.more = false;
-    S.loadingOlder = false;
+    S.more = S.newer = false;
+    S.atEnd = true;
+    S.loadingOlder = S.loadingNewer = false;
     setReply(null);
     setEditing(null);
     hideBanner();
     $('app').classList.remove('drawer');
     $('newMsgs').hidden = true;
+    $('presentBar').hidden = true;
     $('notice').hidden = true;
     renderAll();
     if (S.view.kind === 'srv' || S.view.dm) showEmptyLog('Loading…');
   }
 
-  function requestHistory() {
+  function requestHistory(around) {
     if (!S.view.ch) return;
     S.list = [];
-    S.more = false;
+    S.more = S.newer = false;
+    S.atEnd = true;
+    $('presentBar').hidden = true;
     showEmptyLog('Loading…');
-    sendTo(cur(), { t: 'hist', ch: S.view.ch });
+    sendTo(cur(), around ? { t: 'hist', ch: S.view.ch, around } : { t: 'hist', ch: S.view.ch });
   }
 
-  function gotHistory(msgs, more, before) {
-    if (before) {
-      const log = $('log');
+  function gotHistory(msgs, o) {
+    const log = $('log');
+    if (o.before) {
       const h = log.scrollHeight, top = log.scrollTop;
       S.list = msgs.concat(S.list);
-      S.more = more;
+      S.more = o.more;
       S.loadingOlder = false;
       renderLog();
       log.scrollTop = log.scrollHeight - h + top;
-    } else {
-      S.list = msgs;
-      S.more = more;
+      return;
+    }
+    if (o.after) {
+      const top = log.scrollTop;
+      S.list = S.list.concat(msgs);
+      S.newer = o.newer;
+      S.atEnd = !o.newer;
+      S.loadingNewer = false;
       renderLog();
+      log.scrollTop = top;
+      $('presentBar').hidden = S.atEnd;
+      return;
+    }
+    S.list = msgs;
+    S.more = !!o.more;
+    S.newer = !!o.newer;
+    S.atEnd = !o.newer;
+    $('presentBar').hidden = S.atEnd;
+    renderLog();
+    if (o.around || S.pendingJump) {
+      const id = o.around || S.pendingJump;
+      S.pendingJump = null;
+      requestAnimationFrame(() => flashMsg(id));
+    } else {
       scrollDown();
       markRead();
     }
@@ -612,16 +850,24 @@
     else sendTo(S.user, { t: 'dm-hist', pid: S.view.dm, before: oldest.id });
   }
 
+  function loadNewer() {
+    if (!S.newer || S.loadingNewer || S.view.kind !== 'srv') return;
+    const newest = [...S.list].reverse().find(x => !x.sys);
+    if (!newest) return;
+    S.loadingNewer = true;
+    sendTo(cur(), { t: 'hist', ch: S.view.ch, after: newest.id });
+  }
+
   // Marks what's on screen as read, if you can actually see it.
   let readTimer = 0;
   function markRead() {
     clearTimeout(readTimer);
     readTimer = setTimeout(() => {
-      if (document.visibilityState !== 'visible' || !nearBottom()) return;
+      if (document.visibilityState !== 'visible' || !nearBottom() || !S.atEnd) return;
       if (S.view.kind === 'srv') {
         const srv = cur(), ch = curChannel();
         if (!srv || !ch) return;
-        if (srv.mentions[ch.id]) { srv.mentions[ch.id] = 0; renderRail(); renderTitle(); }
+        if (srv.mentions[ch.id]) { srv.mentions[ch.id] = 0; renderRail(); renderTitle(); renderSide(); }
         if ((ch.last || 0) > (srv.reads[ch.id] || 0)) {
           srv.reads[ch.id] = ch.last;
           sendTo(srv, { t: 'read', ch: ch.id, id: ch.last });
@@ -642,7 +888,10 @@
   const chUnread = (srv, ch) => (ch.last || 0) > (srv.reads[ch.id] || 0);
   const srvUnread = srv => srv.ready && srv.channels.some(c => chUnread(srv, c));
   const srvMentions = srv => Object.values(srv.mentions).reduce((a, b) => a + b, 0);
-  const dmUnread = () => [...S.dms.values()].reduce((a, c) => a + (c.unread || 0), 0);
+  const groups = () => [...S.servers.values()].filter(isGroup);
+  const groupUnread = g => srvUnread(g) ? Math.max(1, srvMentions(g)) : 0;
+  const homeCount = () => [...S.dms.values()].reduce((a, c) => a + (c.unread || 0), 0) + groups().reduce((a, g) => a + groupUnread(g), 0);
+  const incoming = () => S.requests.filter(r => r.dir === 'in').length;
 
   function mentionsMe(m) {
     if (!S.me) return false;
@@ -653,28 +902,43 @@
   }
 
   function renderTitle() {
-    let n = dmUnread();
-    for (const srv of S.servers.values()) n += srvMentions(srv);
+    let n = homeCount() + incoming();
+    for (const srv of S.servers.values()) if (!isGroup(srv) && !S.mutedSrv.has(srv.code)) n += srvMentions(srv);
     document.title = (n ? `(${n}) ` : '') + 'Chat';
   }
 
   // ---------- rendering: rail, sidebar, header, members ----------
-  function avatarEl(u, size, online) {
+  function avatarEl(u, size, presence) {
     const a = el('span', 'av' + (size ? ' ' + size : '') + (u.avatar ? ' emoji' : ''));
     a.style.background = u.color || '#888';
     a.textContent = u.avatar || ((u.name || '?')[0] || '?').toUpperCase();
-    if (online != null) a.append(el('span', 'dot' + (online ? ' on' : '')));
+    if (presence) a.append(el('span', 'dot ' + presence));
     return a;
+  }
+  // Which dot to show: offline, or the person's chosen status.
+  const presenceOf = u => !u.online ? 'off' : (STATUS[u.status] || STATUS.online)[1];
+
+  function badgeFor(srv, u, role) {
+    if (role === 'bot' || (u && u.role === 'bot')) return el('span', 'badge bot', 'BOT');
+    if ((u && u.role === 'admin') || role === 'admin') return el('span', 'badge admin', 'SITE MOD');
+    if ((u && u.role === 'owner') || role === 'owner') return el('span', 'badge owner', isGroup(srv) ? 'GROUP OWNER' : 'OWNER');
+    const t = topRole(srv, u);
+    if (!t) return null;
+    const b = el('span', 'badge role', t.name);
+    b.style.background = t.color;
+    return b;
   }
 
   function renderAll() {
     renderRail(); renderSide(); renderHead(); renderMembers(); renderMe(); renderStatus(); updateComposer(); renderTitle(); renderTyping();
     const home = S.view.kind === 'home';
-    const welcome = home && !S.view.dm && !S.order.length && !S.dms.size && !!S.me;
+    const welcome = home && !S.view.dm && !S.view.friends && !S.order.length && !S.dms.size && !!S.me;
     $('welcome').hidden = !welcome;
-    $('log').hidden = welcome;
-    if (home && !S.view.dm && !welcome) {
-      showEmptyLog(S.dms.size ? 'Pick a conversation on the left.' : "No DMs yet. Click someone's name in a server and choose Message.", 'Direct messages');
+    $('friendsView').hidden = !(home && S.view.friends);
+    $('log').hidden = welcome || (home && S.view.friends);
+    if (home && S.view.friends) renderFriends();
+    else if (home && !S.view.dm && !welcome) {
+      showEmptyLog(S.dms.size || groups().length ? 'Pick a conversation on the left.' : "No DMs yet. Click someone's name in a server and choose Message, or add friends.", 'Direct messages');
     }
   }
 
@@ -684,20 +948,21 @@
     const codes = [...S.order, ...[...S.servers.keys()].filter(c => !S.order.includes(c))];
     for (const code of codes) {
       const srv = S.servers.get(code);
-      if (!srv) continue;
-      const b = el('button', 'rail-btn' + (isView(srv) ? ' on' : ''));
-      b.title = srv.name + (srv.viewOnly ? ' (viewing as mod)' : '');
+      if (!srv || isGroup(srv)) continue;
+      const b = el('button', 'rail-btn' + (isView(srv) ? ' on' : '') + (S.mutedSrv.has(code) ? ' muted' : ''));
+      b.title = srv.name + (srv.viewOnly ? ' (viewing as site mod)' : '') + (S.mutedSrv.has(code) ? ' (muted)' : '');
       b.append(el('span', 'ico', srv.icon || (srv.name || '?')[0].toUpperCase()));
       const pip = el('span', 'pip');
       pip.hidden = !srvUnread(srv);
       b.append(pip);
-      const n = srvMentions(srv);
+      const n = S.mutedSrv.has(code) ? 0 : srvMentions(srv);
       if (n) b.append(el('span', 'count', n > 99 ? '99+' : String(n)));
       b.addEventListener('click', () => go(code));
       list.append(b);
     }
-    $('homeBtn').classList.toggle('on', S.view.kind === 'home');
-    const dn = dmUnread();
+    const homeOn = S.view.kind === 'home' || isGroup(cur());
+    $('homeBtn').classList.toggle('on', homeOn);
+    const dn = homeCount() + incoming();
     const c = $('homeBtn').querySelector('.count');
     c.hidden = !dn;
     c.textContent = dn > 99 ? '99+' : String(dn);
@@ -705,49 +970,107 @@
 
   function renderSide() {
     const srv = cur();
-    $('chanWrap').hidden = !srv;
-    $('dmWrap').hidden = !!srv;
-    $('sideTitle').textContent = srv ? srv.name : 'Direct messages';
-    $('sideCaret').hidden = !srv;
-    $('addChanBtn').hidden = !(srv && isMod(srv));
-    if (srv) {
-      const nav = $('chanList');
-      nav.replaceChildren();
-      for (const ch of srv.channels) {
-        const b = el('button', 'chan' + (S.view.ch === ch.id ? ' on' : '') + (chUnread(srv, ch) ? ' unread' : ''));
-        b.append(el('span', 'hash', ch.readonly ? '📢' : '#'), el('span', 'nm', ch.name));
-        const n = srv.mentions[ch.id];
-        if (n) b.append(el('span', 'count', String(n)));
-        if (isMod(srv)) {
-          const g = el('span', 'gear', '⚙');
-          g.title = 'Channel settings';
-          g.addEventListener('click', e => { e.stopPropagation(); openChannel(ch); });
-          b.append(g);
-        }
-        b.addEventListener('click', () => go(srv.code, ch.id));
-        nav.append(b);
-      }
-      if (!srv.channels.length) nav.append(el('p', 'side-hint', srv.ready ? 'No channels.' : 'Connecting…'));
-    } else {
-      const nav = $('dmList');
-      nav.replaceChildren();
-      for (const c of S.dms.values()) {
-        const b = el('button', 'dm' + (S.view.dm === c.pid ? ' on' : '') + (c.unread ? ' unread' : ''));
-        b.append(avatarEl(c, 'sm'), el('span', 'nm', c.name));
-        if (c.unread) b.append(el('span', 'count', String(c.unread)));
-        const x = el('span', 'x', '✕');
-        x.title = 'Close conversation';
-        x.addEventListener('click', e => {
-          e.stopPropagation();
-          sendTo(S.user, { t: 'dm-close', pid: c.pid });
-          if (S.view.dm === c.pid) goHome();
-        });
-        b.append(x);
-        b.addEventListener('click', () => goHome(c.pid));
-        nav.append(b);
-      }
-      $('dmHint').hidden = S.dms.size > 0;
+    const server = srv && !isGroup(srv);
+    $('chanWrap').hidden = !server;
+    $('dmWrap').hidden = server;
+    $('sideTitle').textContent = server ? srv.name : 'Direct messages';
+    $('sideCaret').hidden = !server;
+    $('addChanBtn').hidden = !(server && can(srv, P.CHANNELS));
+    if (server) renderChannels(srv);
+    else renderDmList();
+  }
+
+  function chanButton(srv, ch) {
+    const b = el('button', 'chan' + (S.view.ch === ch.id ? ' on' : '') + (chUnread(srv, ch) ? ' unread' : ''));
+    b.append(el('span', 'hash', ch.readonly ? '📢' : '#'), el('span', 'nm', ch.name));
+    if (ch.private) { const lock = el('span', 'lock', '🔒'); lock.title = 'Private channel'; b.append(lock); }
+    const n = srv.mentions[ch.id];
+    if (n && !S.mutedSrv.has(srv.code)) b.append(el('span', 'count', String(n)));
+    if (can(srv, P.CHANNELS)) {
+      const g = el('span', 'gear', '⚙');
+      g.title = 'Channel settings';
+      g.addEventListener('click', e => { e.stopPropagation(); openChannel(ch); });
+      b.append(g);
     }
+    b.addEventListener('click', () => go(srv.code, ch.id));
+    return b;
+  }
+
+  function renderChannels(srv) {
+    const nav = $('chanList');
+    nav.replaceChildren();
+    const loose = srv.channels.filter(c => !c.cat || !srv.cats.some(k => k.id === c.cat));
+    for (const ch of loose) nav.append(chanButton(srv, ch));
+    for (const k of srv.cats) {
+      const key = srv.code + ':' + k.id;
+      const closed = S.collapsed.has(key);
+      const inCat = srv.channels.filter(c => c.cat === k.id);
+      const head = el('div', 'cat-head' + (closed ? ' closed' : ''));
+      const t = el('button', 'cat-toggle');
+      t.append(el('span', 'caret', '▾'), el('span', '', k.name));
+      t.addEventListener('click', () => {
+        if (S.collapsed.has(key)) S.collapsed.delete(key); else S.collapsed.add(key);
+        save('chat-collapsed', [...S.collapsed]);
+        renderChannels(srv);
+      });
+      head.append(t);
+      if (can(srv, P.CHANNELS)) {
+        const add = el('button', 'mini', '＋');
+        add.title = 'Create a channel in ' + k.name;
+        add.addEventListener('click', () => openChannel(null, k.id));
+        const g = el('button', 'mini', '⚙');
+        g.title = 'Category settings';
+        g.addEventListener('click', () => openCat(k));
+        head.append(add, g);
+      }
+      nav.append(head);
+      for (const ch of inCat) {
+        // A closed category still shows its open channel and any unread ones.
+        if (closed && S.view.ch !== ch.id && !chUnread(srv, ch)) continue;
+        nav.append(chanButton(srv, ch));
+      }
+    }
+    if (!srv.channels.length) nav.append(el('p', 'side-hint', srv.ready ? 'No channels you can see.' : 'Connecting…'));
+  }
+
+  function renderDmList() {
+    $('friendsBtn').classList.toggle('on', !!S.view.friends);
+    const rc = $('reqCount');
+    rc.hidden = !incoming();
+    rc.textContent = String(incoming());
+    const nav = $('dmList');
+    nav.replaceChildren();
+    // Group DMs first, then one-to-one DMs (newest first, as the server sends them).
+    const items = [...groups().map(g => ({ g })), ...[...S.dms.values()].map(c => ({ c }))];
+    for (const it of items) {
+      if (it.g) {
+        const g = it.g;
+        const b = el('button', 'dm' + (isView(g) ? ' on' : '') + (srvUnread(g) ? ' unread' : ''));
+        b.append(el('span', 'av sm emoji group-av', '👥'), el('span', 'nm', g.name));
+        const n = groupUnread(g);
+        if (n && !S.mutedSrv.has(g.code)) b.append(el('span', 'count', String(n)));
+        b.title = g.ready ? `${g.members.size} people` : '';
+        b.addEventListener('click', () => go(g.code));
+        nav.append(b);
+        continue;
+      }
+      const c = it.c;
+      const b = el('button', 'dm' + (S.view.dm === c.pid ? ' on' : '') + (c.unread ? ' unread' : ''));
+      const f = S.friends.get(c.pid);
+      b.append(avatarEl(c, 'sm', f ? (f.online ? 'on' : 'off') : null), el('span', 'nm', c.name));
+      if (c.unread) b.append(el('span', 'count', String(c.unread)));
+      const x = el('span', 'x', '✕');
+      x.title = 'Close conversation';
+      x.addEventListener('click', e => {
+        e.stopPropagation();
+        sendTo(S.user, { t: 'dm-close', pid: c.pid });
+        if (S.view.dm === c.pid) goHome();
+      });
+      b.append(x);
+      b.addEventListener('click', () => goHome(c.pid));
+      nav.append(b);
+    }
+    $('dmHint').hidden = items.length > 0;
   }
 
   function renderHead() {
@@ -756,9 +1079,13 @@
     title.replaceChildren();
     const tags = $('headTags');
     tags.replaceChildren();
-    if (srv) {
+    if (srv && isGroup(srv)) {
+      title.append(el('span', 'hash', '👥'), document.createTextNode(srv.name));
+      tags.append(el('span', 'sub', `${srv.members.size} people`));
+    } else if (srv) {
       if (ch) {
         title.append(el('span', 'hash', ch.readonly ? '📢' : '#'), document.createTextNode(ch.name));
+        if (ch.private) tags.append(el('span', 'tag', 'Private'));
         if (ch.slow) tags.append(el('span', 'tag', `Slow mode ${ch.slow}s`));
         if (ch.readonly) tags.append(el('span', 'tag', 'Announcements'));
       } else {
@@ -770,9 +1097,12 @@
       const c = S.dms.get(S.view.dm);
       title.textContent = c ? '@ ' + c.name : 'Direct message';
     } else {
-      title.textContent = 'Direct messages';
+      title.textContent = S.view.friends ? 'Friends' : 'Direct messages';
     }
-    $('chanToolsBtn').hidden = !(srv && ch && isMod(srv));
+    $('chanToolsBtn').hidden = !(srv && ch && !isGroup(srv) && can(srv, P.CHANNELS));
+    $('pinsBtn').hidden = !(srv && ch);
+    $('searchBtn').hidden = !srv;
+    $('lbBtn').hidden = !srv || isGroup(srv);
     $('membersBtn').hidden = !srv;
     $('app').classList.toggle('home', !srv);
     $('people').hidden = !srv;
@@ -784,37 +1114,54 @@
     const box = $('memberList');
     box.replaceChildren();
     if (!srv) return;
-    const order = u => -rankOf(u.role);
-    const all = [...srv.members.values()].sort((a, b) => order(a) - order(b) || a.name.localeCompare(b.name));
-    const on = all.filter(u => u.online), off = all.filter(u => !u.online);
-    const group = (label, list, online) => {
+    const all = [...srv.members.values()].sort((a, b) => levelOf(srv, b) - levelOf(srv, a) || a.name.localeCompare(b.name));
+    const online = all.filter(u => u.online), offline = all.filter(u => !u.online);
+    const used = new Set();
+    const group = (label, list) => {
       if (!list.length) return;
       box.append(el('div', 'mem-group', `${label} — ${list.length}`));
-      for (const u of list) {
-        const b = el('button', 'mem' + (online ? '' : ' off'));
-        b.append(avatarEl(u, '', online));
-        const nm = el('span', 'nm', u.name);
-        nm.style.color = u.color;
-        b.append(nm);
-        if (BADGE[u.role]) b.append(el('span', 'badge ' + BADGE[u.role][0], BADGE[u.role][1]));
-        if (S.me && u.pid === S.me.pid) b.append(el('span', 'you', 'you'));
-        b.addEventListener('click', e => openUserMenu(e.currentTarget, u));
-        box.append(b);
-      }
+      for (const u of list) { used.add(u.pid); box.append(memberEl(srv, u)); }
     };
-    group('Online', on, true);
-    group('Offline', off, false);
+    // People online are grouped under their highest role that's set to "show separately".
+    for (const r of srv.roles.filter(r => r.hoist)) {
+      group(r.name, online.filter(u => !used.has(u.pid) && (() => { const t = topHoisted(srv, u); return t && t.id === r.id; })()));
+    }
+    group('Online', online.filter(u => !used.has(u.pid)));
+    group('Offline', offline);
     $('memberCount').textContent = srv.members.size;
+  }
+
+  function topHoisted(srv, u) {
+    let best = null;
+    for (const id of u.roles || []) { const r = roleById(srv, id); if (r && r.hoist && (!best || r.pos > best.pos)) best = r; }
+    return best;
+  }
+
+  function memberEl(srv, u) {
+    const b = el('button', 'mem' + (u.online ? '' : ' off'));
+    b.append(avatarEl(u, '', presenceOf(u)));
+    const text = el('span', 'mem-text');
+    const nm = el('span', 'nm', u.name);
+    nm.style.color = u.color;
+    text.append(nm);
+    if (u.online && u.game && GAME_NAMES[u.game]) text.append(el('span', 'mem-sub', '🎮 Playing ' + GAME_NAMES[u.game]));
+    else if (u.online && u.status === 'away') text.append(el('span', 'mem-sub', 'Away'));
+    else if (u.online && u.status === 'dnd') text.append(el('span', 'mem-sub', 'Do not disturb'));
+    b.append(text);
+    const badge = badgeFor(srv, u);
+    if (badge) b.append(badge);
+    if (S.me && u.pid === S.me.pid) b.append(el('span', 'you', 'you'));
+    b.addEventListener('click', e => openUserMenu(e.currentTarget, u));
+    return b;
   }
 
   function renderMe() {
     const me = S.me || { name: '…', color: '#66739a', avatar: '' };
     const av = $('meAv');
-    av.className = 'av' + (me.avatar ? ' emoji' : '');
-    av.style.background = me.color;
-    av.textContent = me.avatar || (me.name[0] || '?').toUpperCase();
+    av.replaceWith(avatarEl(me, '', S.user.ready ? (STATUS[me.status] || STATUS.online)[1] : 'off'));
+    $('meBtn').querySelector('.av').id = 'meAv';
     $('meName').textContent = me.name;
-    $('meStatus').textContent = S.user.ready ? 'Online' : S.user.ws ? 'Connecting…' : 'Offline';
+    $('meStatus').textContent = !S.user.ready ? (S.user.ws ? 'Connecting…' : 'Offline') : (STATUS[me.status] || STATUS.online)[0];
   }
 
   function renderStatus() {
@@ -825,14 +1172,63 @@
       if (srv.ready) { text = 'Connected'; kind = 'ok'; }
       else if (srv.ws) { text = 'Connecting…'; kind = 'wait'; }
       else { text = srv.problem ? 'Not connected' : 'Reconnecting…'; kind = srv.problem ? 'bad' : 'wait'; }
-    } else {
-      if (S.user.ready) { text = 'Connected'; kind = 'ok'; }
-      else if (S.user.ws || S.user.timer) { text = 'Connecting…'; kind = 'wait'; }
-      else { text = 'Offline'; kind = 'bad'; }
-    }
+    } else if (S.user.ready) { text = 'Connected'; kind = 'ok'; }
+    else if (S.user.ws || S.user.timer) { text = 'Connecting…'; kind = 'wait'; }
+    else { text = 'Offline'; kind = 'bad'; }
     s.textContent = text;
     s.className = 'status ' + kind;
     renderMe();
+  }
+
+  // ---------- friends page ----------
+  function personRow(p, buttons, presence) {
+    const row = el('div', 'person');
+    row.append(avatarEl(p, '', presence));
+    const t = el('div', 'person-text');
+    const nm = el('b', '', p.name);
+    nm.style.color = p.color;
+    t.append(nm);
+    if (presence) t.append(el('span', 'sub', presence === 'on' ? 'Online' : 'Offline'));
+    row.append(t);
+    const box = el('div', 'person-btns');
+    for (const [label, fn, cls] of buttons) {
+      const b = el('button', 'btn ' + (cls || 'ghost'), label);
+      b.type = 'button';
+      b.addEventListener('click', fn);
+      box.append(b);
+    }
+    row.append(box);
+    return row;
+  }
+
+  function renderFriends() {
+    const reqs = $('reqList');
+    reqs.replaceChildren();
+    const inReq = S.requests.filter(r => r.dir === 'in'), outReq = S.requests.filter(r => r.dir === 'out');
+    if (inReq.length) {
+      reqs.append(el('div', 'mem-group', `Friend requests — ${inReq.length}`));
+      for (const r of inReq) {
+        reqs.append(personRow(r, [
+          ['Accept', () => sendTo(S.user, { t: 'friend-accept', pid: r.pid }), ''],
+          ['Decline', () => sendTo(S.user, { t: 'friend-remove', pid: r.pid })]
+        ]));
+      }
+    }
+    if (outReq.length) {
+      reqs.append(el('div', 'mem-group', `Sent — ${outReq.length}`));
+      for (const r of outReq) reqs.append(personRow(r, [['Cancel', () => sendTo(S.user, { t: 'friend-remove', pid: r.pid })]]));
+    }
+    const list = $('friendList');
+    list.replaceChildren();
+    const friends = [...S.friends.values()].sort((a, b) => (b.online - a.online) || a.name.localeCompare(b.name));
+    list.append(el('div', 'mem-group', `Friends — ${friends.length}`));
+    if (!friends.length) list.append(el('p', 'sub', 'No friends yet. Click someone\'s name in a server and choose "Add friend".'));
+    for (const f of friends) {
+      list.append(personRow(f, [
+        ['Message', () => startDm(f.pid), ''],
+        ['Remove', () => { if (confirm(`Remove ${f.name} from your friends?`)) sendTo(S.user, { t: 'friend-remove', pid: f.pid }); }]
+      ], f.online ? 'on' : 'off'));
+    }
   }
 
   // ---------- rendering: messages ----------
@@ -856,9 +1252,11 @@
   }
 
   function emptyText() {
-    if (S.view.kind === 'srv') {
+    const srv = cur();
+    if (srv && isGroup(srv)) return { title: srv.name, text: 'This is the start of your group DM.' };
+    if (srv) {
       const ch = curChannel();
-      return { title: ch ? 'Welcome to #' + ch.name : 'Welcome', text: 'This is the start of the channel. Say hi!' };
+      return { title: ch ? 'Welcome to #' + ch.name : 'Welcome', text: 'This is the start of the channel. Say hi! Type / for commands.' };
     }
     const c = S.dms.get(S.view.dm);
     return { title: c ? c.name : 'Direct message', text: 'This is the start of your conversation.' };
@@ -894,6 +1292,11 @@
       log.append(msgEl(m, prev));
       prev = m;
     }
+    if (S.newer) {
+      const b = el('button', 'btn ghost more', 'Load newer messages');
+      b.addEventListener('click', loadNewer);
+      log.append(b);
+    }
     if (keepBottom) log.scrollTop = log.scrollHeight - fromBottom;
   }
 
@@ -912,34 +1315,118 @@
     old.replaceWith(msgEl(m, i > 0 ? S.list[i - 1] : null));
   }
 
-  function textWithMentions(text) {
-    const frag = document.createDocumentFragment();
-    for (const p of text.split(/(@[\p{L}\p{N}_.\-]+)/u)) {
-      if (p.startsWith('@') && p.length > 1) frag.append(el('span', 'at', p));
-      else if (p) frag.append(document.createTextNode(p));
+  // The body of a message, by kind.
+  function contentEl(m, srv) {
+    const d = parse(m.body);
+    switch (m.kind) {
+      case 'sticker': return stickerEl(m.body);
+      case 'image': return imageEl(m.body);
+      case 'invite': return inviteEl(m);
+      case 'poll': return pollEl(m, srv);
+      case 'roll': {
+        const box = el('div', 'cmd-card');
+        box.append(el('span', 'cmd-ico', '🎲'), el('span', '', `rolled ${d.spec}: `));
+        box.append(el('b', '', d.rolls.length > 1 ? `${d.rolls.join(' + ')} = ${d.total}` : String(d.total)));
+        return box;
+      }
+      case 'flip': {
+        const box = el('div', 'cmd-card');
+        box.append(el('span', 'cmd-ico', '🪙'), el('span', '', 'flipped a coin: '), el('b', '', d.r === 'heads' ? 'Heads' : 'Tails'));
+        return box;
+      }
+      case '8ball': {
+        const box = el('div', 'cmd-card col');
+        box.append(el('span', 'sub', 'asked the 8-ball: ' + d.q));
+        const a = el('div');
+        a.append(el('span', 'cmd-ico', '🎱'), el('b', '', d.a));
+        box.append(a);
+        return box;
+      }
+      case 'trivia': {
+        const box = el('div', 'cmd-card col trivia');
+        box.append(el('span', 'sub', `❓ Trivia from ${d.by} · ${d.secs} seconds · type your answer in chat`), el('b', 'trivia-q', d.q));
+        return box;
+      }
+      case 'trivia-win': {
+        const box = el('div', 'cmd-card win');
+        box.append(el('span', 'cmd-ico', '🎉'), el('b', '', d.name), el('span', '', ` got it! The answer was "${d.a}". ${d.name} has ${d.pts} trivia point${d.pts === 1 ? '' : 's'}.`));
+        return box;
+      }
+      case 'trivia-end': {
+        const box = el('div', 'cmd-card');
+        box.append(el('span', 'cmd-ico', '⏰'), el('span', '', `Time's up! The answer was `), el('b', '', `"${d.a}"`), el('span', '', '.'));
+        return box;
+      }
+      default: {
+        const t = el('div', 'text');
+        t.append(F.render(m.body));
+        if (m.edited) { const e = el('span', 'edited', '(edited)'); e.title = 'Edited ' + new Date(m.edited).toLocaleString(); t.append(e); }
+        return t;
+      }
     }
-    return frag;
+  }
+
+  function inviteEl(m) {
+    const [game, code] = m.body.split(':');
+    const g = INVITE_GAMES[game];
+    const box = el('div', 'invite-card');
+    if (!g) { box.textContent = 'Game invite'; return box; }
+    const img = el('div', 'invite-thumb');
+    img.style.backgroundImage = `url('${g.thumb}')`;
+    const t = el('div', 'invite-text');
+    t.append(el('span', 'sub', `${m.name} invited you to play`), el('b', '', g.name), el('span', 'sub', `Room ${code}`));
+    const join = el('a', 'btn', 'Join');
+    join.href = g.url(code);
+    join.target = '_blank';
+    join.rel = 'noopener';
+    box.append(img, t, join);
+    return box;
+  }
+
+  function pollEl(m, srv) {
+    const d = parse(m.body);
+    const v = m.v || {};
+    const total = Object.values(v).reduce((a, l) => a + l.length, 0);
+    const meP = S.me && S.me.pid;
+    const box = el('div', 'poll');
+    box.append(el('b', 'poll-q', '📊 ' + (d.q || '')));
+    (d.o || []).forEach((opt, i) => {
+      const n = (v[i] || []).length;
+      const pct = total ? Math.round(n * 100 / total) : 0;
+      const b = el('button', 'poll-opt' + ((v[i] || []).includes(meP) ? ' mine' : ''));
+      b.type = 'button';
+      const bar = el('span', 'poll-bar');
+      bar.style.width = pct + '%';
+      b.append(bar, el('span', 'poll-label', opt), el('span', 'poll-n', total ? `${n} · ${pct}%` : ''));
+      b.title = (v[i] || []).map(p => (srv && srv.members.get(p) || {}).name || 'someone').slice(0, 12).join(', ');
+      b.addEventListener('click', () => sendTo(srv, { t: 'vote', id: m.id, opt: i }));
+      box.append(b);
+    });
+    box.append(el('span', 'sub', `${total} vote${total === 1 ? '' : 's'} · click to vote, again to take it back`));
+    return box;
   }
 
   function msgEl(m, prev) {
     if (m.sys) return el('div', 'sys', m.text);
     const srv = cur();
     const meP = S.me && S.me.pid;
-    const who = { pid: m.pid, name: m.name, color: m.color, avatar: m.avatar, role: m.role };
+    const member = srv && srv.members.get(m.pid);
+    const who = member || { pid: m.pid, name: m.name, color: m.color, avatar: m.avatar, role: m.role };
 
     if (m.kind === 'join') {
       const row = el('div', 'msg join');
       row.dataset.key = keyOf(m);
+      row.dataset.id = m.id;
       row.append(el('span', 'arrow', '→'));
       const b = el('b', '', m.name);
       b.style.color = m.color;
       b.addEventListener('click', e => openUserMenu(e.currentTarget, who));
-      row.append(b, document.createTextNode(' joined the server. Say hi! '), el('span', 'time', fmtTime(m.ts)));
+      row.append(b, document.createTextNode(isGroup(srv) ? ' joined the group. ' : ' joined the server. Say hi! '), el('span', 'time', fmtTime(m.ts)));
       return row;
     }
 
     const first = !prev || prev.sys || prev.kind === 'join' || prev.pid !== m.pid || m.ts - prev.ts > 5 * 60e3 || !!m.reply || dayKey(prev.ts) !== dayKey(m.ts);
-    const row = el('div', 'msg' + (first ? ' first' : '') + (m.pid === meP ? ' mine' : '') + (m.reply ? ' has-reply' : ''));
+    const row = el('div', 'msg' + (first ? ' first' : '') + (m.pid === meP ? ' mine' : '') + (m.reply ? ' has-reply' : '') + (m.pinned ? ' pinned' : '') + (m.role === 'bot' ? ' botmsg' : ''));
     if (m.pid !== meP && mentionsMe(m)) row.classList.add('mentioned');
     row.dataset.key = keyOf(m);
     if (m.id) row.dataset.id = m.id;
@@ -949,7 +1436,7 @@
       if (m.rp && !m.rp.gone) {
         const nm = el('b', '', '@' + m.rp.name);
         nm.style.color = m.rp.color;
-        r.append(nm, el('span', '', m.rp.kind === 'text' ? m.rp.body : m.rp.kind === 'image' ? 'Image' : m.rp.kind === 'sticker' ? 'Sticker' : ''));
+        r.append(nm, el('span', '', m.rp.kind === 'text' ? F.plain(m.rp.body) : m.rp.kind === 'image' ? 'Image' : m.rp.kind === 'sticker' ? 'Sticker' : 'Message'));
         r.addEventListener('click', () => jumpTo(m.reply));
       } else {
         r.append(el('span', '', 'Original message was deleted'));
@@ -958,31 +1445,27 @@
     }
 
     if (first) {
-      const av = avatarEl(who);
-      av.addEventListener('click', e => openUserMenu(e.currentTarget, who));
+      const av = avatarEl({ ...who, name: m.name, color: m.color, avatar: m.avatar });
+      if (m.role !== 'bot') av.addEventListener('click', e => openUserMenu(e.currentTarget, who));
       row.append(av);
       const head = el('div', 'who');
       const name = el('button', 'name', m.name);
       name.style.color = m.color;
-      name.addEventListener('click', e => openUserMenu(e.currentTarget, who));
+      if (m.role !== 'bot') name.addEventListener('click', e => openUserMenu(e.currentTarget, who));
       head.append(name);
-      if (BADGE[m.role]) head.append(el('span', 'badge ' + BADGE[m.role][0], BADGE[m.role][1]));
+      const badge = m.dm ? null : badgeFor(srv, member, m.role);
+      if (badge) head.append(badge);
       const time = el('span', 'time', fmtTime(m.ts));
       time.title = new Date(m.ts).toLocaleString();
       head.append(time);
+      if (m.pinned) head.append(el('span', 'pin-mark', '📌'));
       row.append(head);
     } else {
       row.title = fmtTime(m.ts);
+      if (m.pinned) row.append(el('span', 'pin-mark side', '📌'));
     }
 
-    if (m.kind === 'sticker') row.append(stickerEl(m.body));
-    else if (m.kind === 'image') row.append(imageEl(m.body));
-    else {
-      const t = el('div', 'text');
-      t.append(textWithMentions(m.body));
-      if (m.edited) { const e = el('span', 'edited', '(edited)'); e.title = 'Edited ' + new Date(m.edited).toLocaleString(); t.append(e); }
-      row.append(t);
-    }
+    row.append(contentEl(m, srv));
 
     if (m.r && Object.keys(m.r).length) {
       const box = el('div', 'reacts');
@@ -1010,40 +1493,45 @@
     if (!m.dm && srv) {
       act('😀', 'Add reaction', a => openReactMenu(a, m));
       act('↩', 'Reply', () => setReply(m));
+      if (isGroup(srv) || can(srv, P.MESSAGES)) act('📌', m.pinned ? 'Unpin' : 'Pin', () => sendTo(srv, { t: m.pinned ? 'unpin' : 'pin', id: m.id }));
     }
     if (mine && m.kind === 'text') act('✏️', 'Edit', () => setEditing(m));
-    if (mine || (!m.dm && canModerate(srv, m.role))) {
+    const canDel = mine || (!m.dm && srv && can(srv, P.MESSAGES) && (m.role === 'bot' || levelOf(srv, meIn(srv)) > levelOf(srv, member || { role: m.role })));
+    if (canDel) {
       act('🗑', 'Delete', () => {
         if (!confirm('Delete this message?')) return;
         if (m.dm) sendTo(S.user, { t: 'dm-del', pid: S.view.dm, mid: m.mid });
         else sendTo(srv, { t: 'del', id: m.id });
       }, 'danger');
     }
-    if (!mine && m.role !== 'admin' && !(srv && isMod(srv))) {
+    if (!mine && m.role !== 'admin' && m.role !== 'bot' && !(srv && isStaff(srv))) {
       act('⚑', 'Report to the site mods', () => {
         if (!confirm(`Report this message from ${m.name} to the site mods?`)) return;
         if (m.dm) sendTo(S.user, { t: 'dm-report', pid: S.view.dm, mid: m.mid });
         else sendTo(srv, { t: 'report', id: m.id });
       });
     }
-    if (!mine) act('⋯', 'More', a => openUserMenu(a, who));
+    if (!mine && m.role !== 'bot') act('⋯', 'More', a => openUserMenu(a, who));
     if (acts.children.length) row.append(acts);
     return row;
   }
 
-  function canModerate(srv, role) {
-    if (!srv) return false;
-    const mine = rankOf(myRole(srv));
-    return mine >= RANK.mod && mine > rankOf(role);
-  }
-
-  function jumpTo(id) {
+  function flashMsg(id) {
     const row = $('log').querySelector(`.msg[data-id="${id}"]`);
-    if (!row) return toast('That message is too far back to show');
-    row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    if (!row) return false;
+    row.scrollIntoView({ block: 'center' });
     row.classList.remove('flash');
     void row.offsetWidth;
     row.classList.add('flash');
+    return true;
+  }
+
+  // Scrolls to a message, loading the history around it if it isn't on screen.
+  function jumpTo(id, ch) {
+    const srv = cur();
+    if (ch && srv && ch !== S.view.ch) return go(srv.code, ch, id);
+    if (flashMsg(id)) return;
+    if (srv) { S.pendingJump = id; requestHistory(id); }
   }
 
   function stickerEl(id) {
@@ -1066,7 +1554,7 @@
     img.decoding = 'async';
     img.src = imgUrl(S.view.code, id);
     const stick = nearBottom();
-    img.addEventListener('load', () => { if (stick || nearBottom()) scrollDown(); });
+    img.addEventListener('load', () => { if (S.atEnd && (stick || nearBottom())) scrollDown(); });
     img.addEventListener('error', () => {
       b.replaceChildren(document.createTextNode('Image removed'));
       b.className = 'imgmsg gone';
@@ -1081,7 +1569,7 @@
     return b;
   }
 
-  // ---------- typing ----------
+  // ---------- typing (and the command hint) ----------
   let typingTimer = 0;
   function setTyping(key, pid, name) {
     if (S.me && pid === S.me.pid) return;
@@ -1098,6 +1586,10 @@
     clearTimeout(typingTimer);
     const box = $('typing');
     box.replaceChildren();
+    if (cur() && $('input').value.startsWith('/')) {
+      box.append(el('span', 'hint', HELP));
+      return;
+    }
     const m = S.typing.get(viewKey());
     if (!m) return;
     const now = Date.now();
@@ -1118,7 +1610,7 @@
     const r = anchor.getBoundingClientRect();
     const w = menu.offsetWidth, h = menu.offsetHeight;
     menu.style.left = Math.max(8, Math.min(innerWidth - w - 8, r.left)) + 'px';
-    menu.style.top = (r.bottom + h + 8 > innerHeight ? Math.max(8, r.top - h - 6) : r.bottom + 6) + 'px';
+    menu.style.top = Math.max(8, r.bottom + h + 8 > innerHeight ? r.top - h - 6 : r.bottom + 6) + 'px';
   }
 
   function menuItem(menu, label, fn, cls) {
@@ -1126,51 +1618,97 @@
     b.type = 'button';
     b.addEventListener('click', () => { menu.hidden = true; fn(); });
     menu.append(b);
+    return b;
   }
 
+  // The profile card you get from clicking someone's name.
   function openUserMenu(anchor, u) {
     const menu = $('userMenu');
     menu.replaceChildren();
     const srv = cur();
-    const member = srv && srv.members.get(u.pid);
-    const role = member ? member.role : u.role;
-    const head = el('div', 'menu-head');
-    head.append(avatarEl(member || u, '', member ? member.online : null));
-    const t = el('div');
-    t.append(el('b', '', u.name));
-    if (BADGE[role]) t.append(el('span', 'badge ' + BADGE[role][0], BADGE[role][1]));
-    head.append(t);
-    menu.append(head);
+    const member = (srv && srv.members.get(u.pid)) || null;
+    const p = member || u;
+    const card = el('div', 'card-head');
+    card.append(avatarEl(p, 'big', member ? presenceOf(member) : null));
+    const t = el('div', 'card-text');
+    const nm = el('b', 'card-name', p.name);
+    nm.style.color = p.color;
+    t.append(nm);
+    const badge = srv && member ? badgeFor(srv, member) : null;
+    if (badge) t.append(badge);
+    if (member) {
+      if (!member.online) t.append(el('span', 'sub', 'Offline'));
+      else if (member.game && GAME_NAMES[member.game]) t.append(el('span', 'card-game', '🎮 Playing ' + GAME_NAMES[member.game]));
+      else t.append(el('span', 'sub', (STATUS[member.status] || STATUS.online)[0]));
+    }
+    card.append(t);
+    menu.append(card);
+    if (member && member.bio) menu.append(el('p', 'card-bio', member.bio));
 
+    // Roles: shown to everyone; editable by people with the Roles permission.
+    if (srv && member && !isGroup(srv)) {
+      const editable = can(srv, P.ROLES) && member.role !== 'owner' && (u.pid === S.me.pid || outranks(srv, member) || isOwner(srv));
+      const mine = levelOf(srv, meIn(srv));
+      const list = srv.roles.filter(r => (member.roles || []).includes(r.id) || (editable && (isOwner(srv) || r.pos + 1000 < mine)));
+      if (list.length) {
+        const box = el('div', 'chip-list');
+        for (const r of list) {
+          const has = (member.roles || []).includes(r.id);
+          const chip = el(editable ? 'button' : 'span', 'chip' + (has ? ' on' : ''));
+          const dot = el('span', 'chip-dot');
+          dot.style.background = r.color;
+          chip.append(dot, document.createTextNode(r.name));
+          if (editable && (isOwner(srv) || r.pos + 1000 < mine)) {
+            chip.type = 'button';
+            chip.title = has ? 'Click to remove this role' : 'Click to give this role';
+            chip.addEventListener('click', () => { menu.hidden = true; sendTo(srv, { t: 'role-set', pid: u.pid, id: r.id, on: !has }); });
+          }
+          box.append(chip);
+        }
+        menu.append(box);
+      }
+    }
+
+    menu.append(el('div', 'menu-sep'));
     const me = S.me;
     if (!me || u.pid === me.pid) {
       menuItem(menu, 'Edit your profile', () => openProfile(false));
     } else {
       const blocked = S.blocked.has(u.pid);
       if (!blocked) menuItem(menu, 'Message', () => startDm(u.pid));
+      const friend = S.friends.has(u.pid);
+      const req = S.requests.find(r => r.pid === u.pid);
+      if (!blocked && !friend) {
+        if (req && req.dir === 'in') menuItem(menu, 'Accept friend request', () => sendTo(S.user, { t: 'friend-accept', pid: u.pid }));
+        else if (req) menuItem(menu, 'Friend request sent', () => {}, 'sub');
+        else menuItem(menu, 'Add friend', () => sendTo(S.user, { t: 'friend-req', pid: u.pid }));
+      }
       if (srv) menuItem(menu, 'Mention', () => mention(u.name));
       menuItem(menu, blocked ? 'Unblock' : 'Block', () => {
         if (blocked) sendTo(S.user, { t: 'unblock', pid: u.pid });
-        else if (confirm(`Block ${u.name}? They won't be able to DM you, and your conversation with them is hidden.`)) {
+        else if (confirm(`Block ${u.name}? They won't be able to DM you, they're removed from your friends, and your conversation with them is hidden.`)) {
           sendTo(S.user, { t: 'block', pid: u.pid, name: u.name });
           if (S.view.dm === u.pid) goHome();
         }
       });
-      if (srv && canModerate(srv, role)) {
+      const target = member || u;
+      const modOk = srv && outranks(srv, target) && (isGroup(srv) ? isOwner(srv) : can(srv, P.MEMBERS));
+      if (modOk) {
         menu.append(el('div', 'menu-sep'));
         const ch = S.view.ch;
         menuItem(menu, 'Mute 5 minutes', () => sendTo(srv, { t: 'mute', pid: u.pid, mins: 5, ch }));
         menuItem(menu, 'Mute 1 hour', () => sendTo(srv, { t: 'mute', pid: u.pid, mins: 60, ch }));
         menuItem(menu, 'Unmute', () => sendTo(srv, { t: 'unmute', pid: u.pid, ch }));
-        if (isOwner(srv) && member && role !== 'owner') {
-          menuItem(menu, role === 'mod' ? 'Remove mod' : 'Make mod', () => sendTo(srv, { t: 'role', pid: u.pid, role: role === 'mod' ? '' : 'mod', ch }));
+        if (isGroup(srv)) {
+          menuItem(menu, 'Remove from group', () => { if (confirm(`Remove ${u.name} from the group?`)) sendTo(srv, { t: 'kick', pid: u.pid, ch }); }, 'danger');
+        } else {
+          menuItem(menu, 'Kick from server', () => {
+            if (confirm(`Kick ${u.name}? They can rejoin with the code after 10 minutes.`)) sendTo(srv, { t: 'kick', pid: u.pid, ch });
+          }, 'danger');
+          menuItem(menu, 'Ban from server', () => {
+            if (confirm(`Ban ${u.name} from ${srv.name}? They can't rejoin until someone unbans them.`)) sendTo(srv, { t: 'sban', pid: u.pid, ch, purge: confirm('Also delete all of their messages in this server?') });
+          }, 'danger');
         }
-        menuItem(menu, 'Kick from server', () => {
-          if (confirm(`Kick ${u.name}? They can rejoin with the code after 10 minutes.`)) sendTo(srv, { t: 'kick', pid: u.pid, ch });
-        }, 'danger');
-        menuItem(menu, 'Ban from server', () => {
-          if (confirm(`Ban ${u.name} from ${srv.name}? They can't rejoin until a mod unbans them.`)) sendTo(srv, { t: 'sban', pid: u.pid, ch, purge: confirm('Also delete all of their messages in this server?') });
-        }, 'danger');
         if (myRole(srv) === 'admin') {
           menuItem(menu, 'Ban from all of chat (device)', () => {
             if (confirm(`Ban ${u.name} from all of chat? This also deletes their messages.`)) sendTo(srv, { t: 'ban', pid: u.pid, ch });
@@ -1200,32 +1738,48 @@
     placeMenu(menu, anchor);
   }
 
-  function openSrvMenu() {
+  function toggleMute(srv) {
+    if (S.mutedSrv.has(srv.code)) { S.mutedSrv.delete(srv.code); toast(`${srv.name} unmuted`); }
+    else { S.mutedSrv.add(srv.code); toast(`${srv.name} muted: no sounds, notifications or mention counts`); }
+    save('chat-muted', [...S.mutedSrv]);
+    renderRail(); renderSide(); renderTitle();
+  }
+
+  function openSrvMenu(anchor) {
     const srv = cur();
     if (!srv) return;
     const menu = $('srvMenu');
     menu.replaceChildren();
-    menuItem(menu, `Copy server code: ${srv.code}`, async () => {
-      try { await navigator.clipboard.writeText(srv.code); toast('Server code copied'); }
-      catch (e) { prompt('Copy this server code:', srv.code); }
-    });
-    if (isMod(srv)) {
-      menuItem(menu, 'Server settings', openSrvSettings);
-      menuItem(menu, 'Create channel', () => openChannel(null));
-    }
-    if (!srv.viewOnly && myRole(srv) !== 'owner' && srv.me && myRole(srv) !== 'admin') {
+    if (isGroup(srv)) {
+      if (isOwner(srv)) menuItem(menu, 'Rename group', () => {
+        const n = prompt('New name for the group:', srv.name);
+        if (n && n.trim()) sendTo(srv, { t: 'srv-edit', name: n.trim() });
+      });
+      menuItem(menu, 'Add a friend', () => openGroupDlg(srv));
+      menuItem(menu, S.mutedSrv.has(srv.code) ? 'Unmute group' : 'Mute group', () => toggleMute(srv));
       menu.append(el('div', 'menu-sep'));
-      menuItem(menu, 'Leave server', () => {
-        if (confirm(`Leave ${srv.name}? You can rejoin with the code ${srv.code}.`)) sendTo(srv, { t: 'leave' });
-      }, 'danger');
-    }
-    if (srv.viewOnly) {
-      menuItem(menu, 'Close (stop viewing)', () => dropServer(srv.code));
+      menuItem(menu, 'Leave group', () => { if (confirm(`Leave ${srv.name}?`)) sendTo(srv, { t: 'leave' }); }, 'danger');
+    } else {
+      menuItem(menu, `Copy server code: ${srv.code}`, async () => {
+        try { await navigator.clipboard.writeText(srv.code); toast('Server code copied'); }
+        catch (e) { prompt('Copy this server code:', srv.code); }
+      });
+      menuItem(menu, S.mutedSrv.has(srv.code) ? 'Unmute server' : 'Mute server', () => toggleMute(srv));
+      if (isOwner(srv) || can(srv, P.SERVER | P.ROLES | P.MEMBERS)) menuItem(menu, 'Server settings', openSrvSettings);
+      if (can(srv, P.CHANNELS)) {
+        menuItem(menu, 'Create channel', () => openChannel(null));
+        menuItem(menu, 'Create category', () => openCat(null));
+      }
+      if (!srv.viewOnly && myRole(srv) !== 'owner' && myRole(srv) !== 'admin') {
+        menu.append(el('div', 'menu-sep'));
+        menuItem(menu, 'Leave server', () => {
+          if (confirm(`Leave ${srv.name}? You can rejoin with the code ${srv.code}.`)) sendTo(srv, { t: 'leave' });
+        }, 'danger');
+      }
+      if (srv.viewOnly) menuItem(menu, 'Close (stop viewing)', () => dropServer(srv.code));
     }
     closeMenus('srvMenu');
-    placeMenu(menu, $('srvMenuBtn'));
-    menu.style.left = $('side').getBoundingClientRect().left + 8 + 'px';
-    menu.style.width = ($('side').offsetWidth - 16) + 'px';
+    placeMenu(menu, anchor);
   }
 
   function mention(name) {
@@ -1263,8 +1817,8 @@
       $('input').value = m.body;
       $('input').focus();
       updateCount();
-    } else if (!quiet) {
-      if (!S.reply) t.replaceChildren();
+    } else if (!quiet && !S.reply) {
+      t.replaceChildren();
     }
     $('replyBar').hidden = !S.reply && !S.editing;
     updateComposer();
@@ -1287,11 +1841,12 @@
     const now = Date.now();
     const connected = srv ? !!(srv.ready && srv.ws && srv.ws.readyState === 1) : !!(S.user.ready && S.user.ws);
     const muted = srv ? srv.muted : S.dmMuted;
-    const images = srv && srv.images;
-    $('imgBtn').hidden = !images;
-    $('imgBtn').disabled = !connected || S.uploading || muted > now;
+    $('imgBtn').hidden = !(srv && srv.images);
+    $('pollBtn').hidden = !srv;
+    for (const id of ['imgBtn', 'pollBtn']) $(id).disabled = !connected || muted > now;
+    $('imgBtn').disabled = $('imgBtn').disabled || S.uploading;
     $('imgBtn').classList.toggle('uploading', S.uploading);
-    const blocked = !!(srv && ch && ch.readonly && !isMod(srv));
+    const blocked = !!(srv && ch && ch.readonly && !isStaff(srv));
     if (muted > now) {
       input.disabled = btn.disabled = $('stickerBtn').disabled = true;
       input.placeholder = `You're muted until ${fmtTime(muted)}`;
@@ -1299,15 +1854,16 @@
       return;
     }
     if (blocked) {
-      input.disabled = btn.disabled = $('stickerBtn').disabled = $('imgBtn').disabled = true;
-      input.placeholder = `Only mods can post in #${ch.name}`;
+      input.disabled = btn.disabled = $('stickerBtn').disabled = $('imgBtn').disabled = $('pollBtn').disabled = true;
+      input.placeholder = `Only staff can post in #${ch.name}`;
       return;
     }
-    input.disabled = $('stickerBtn').disabled = !connected;
+    input.disabled = !connected;
     $('stickerBtn').disabled = !connected || !!S.editing;
-    if (srv) input.placeholder = ch ? `Message #${ch.name}` : 'Message';
+    if (srv && isGroup(srv)) input.placeholder = `Message ${srv.name}`;
+    else if (srv) input.placeholder = ch ? `Message #${ch.name}` : 'Message';
     else { const c = S.dms.get(S.view.dm); input.placeholder = c ? `Message @${c.name}` : 'Message'; }
-    const slow = srv && ch && !isMod(srv) ? ch.slow : 0;
+    const slow = srv && ch && !isStaff(srv) ? ch.slow : 0;
     const wait = slow && !S.editing ? S.lastSent + slow * 1000 - now : 0;
     if (wait > 0) {
       btn.disabled = true;
@@ -1326,6 +1882,7 @@
     c.className = n >= 400 ? 'over' : '';
   }
 
+  let lastTyping = 0;
   $('composer').addEventListener('submit', e => {
     e.preventDefault();
     const input = $('input');
@@ -1348,15 +1905,17 @@
       setReply(null);
       updateCount();
       updateComposer();
+      renderTyping();
       setTimeout(() => { draft = ''; }, 3000);
     }
   });
 
-  let lastTyping = 0;
   $('input').addEventListener('input', () => {
     updateCount();
+    renderTyping();
     const now = Date.now();
-    if (!$('input').value.trim() || S.editing || now - lastTyping < 2500) return;
+    const v = $('input').value.trim();
+    if (!v || v.startsWith('/') || S.editing || now - lastTyping < 2500) return;
     lastTyping = now;
     if (S.view.kind === 'srv') sendTo(cur(), { t: 'typing', ch: S.view.ch });
     else if (S.view.dm) sendTo(S.user, { t: 'dm-typing', pid: S.view.dm });
@@ -1405,7 +1964,131 @@
     grid.hidden = !grid.hidden;
   });
 
-  // ---------- sending images (servers only; DMs are text and stickers) ----------
+  // ---------- polls ----------
+  function pollOptInput(v) {
+    const i = el('input');
+    i.maxLength = 60;
+    i.value = v || '';
+    i.placeholder = 'Option ' + ($('pollOpts').children.length + 1);
+    i.autocomplete = 'off';
+    $('pollOpts').append(i);
+    return i;
+  }
+  $('pollBtn').addEventListener('click', () => {
+    $('pollQ').value = '';
+    $('pollOpts').replaceChildren();
+    pollOptInput(); pollOptInput();
+    $('pollErr').textContent = '';
+    $('pollAdd').hidden = false;
+    $('pollDlg').showModal();
+    $('pollQ').focus();
+  });
+  $('pollAdd').addEventListener('click', () => {
+    if ($('pollOpts').children.length < 6) pollOptInput().focus();
+    $('pollAdd').hidden = $('pollOpts').children.length >= 6;
+  });
+  $('pollForm').addEventListener('submit', e => {
+    e.preventDefault();
+    const q = $('pollQ').value.trim();
+    const opts = [...$('pollOpts').children].map(i => i.value.trim()).filter(Boolean);
+    if (!q) { $('pollErr').textContent = 'Ask a question.'; return; }
+    if (opts.length < 2) { $('pollErr').textContent = 'Give at least 2 options.'; return; }
+    if (sendTo(cur(), { t: 'poll', ch: S.view.ch, q, opts })) $('pollDlg').close();
+  });
+
+  // ---------- pins, search and leaderboards ----------
+  function openList(kind) {
+    const srv = cur();
+    if (!srv) return;
+    $('listTitle').textContent = kind === 'pins' ? `📌 Pinned in ${isGroup(srv) ? srv.name : '#' + ((curChannel() || {}).name || '')}` : `🔍 Search ${srv.name}`;
+    $('searchForm').hidden = kind !== 'search';
+    $('listBody').replaceChildren(el('p', 'sub', kind === 'pins' ? 'Loading…' : 'Type at least 2 letters.'));
+    $('listDlg').showModal();
+    if (kind === 'pins') sendTo(srv, { t: 'pins', ch: S.view.ch });
+    else { $('searchInput').value = ''; $('searchInput').focus(); }
+  }
+  $('pinsBtn').addEventListener('click', () => openList('pins'));
+  $('searchBtn').addEventListener('click', () => openList('search'));
+  $('searchForm').addEventListener('submit', e => {
+    e.preventDefault();
+    const q = $('searchInput').value.trim();
+    if (q.length < 2) return;
+    $('listBody').replaceChildren(el('p', 'sub', 'Searching…'));
+    sendTo(cur(), { t: 'search', q });
+  });
+
+  function renderList(kind, msgs, q) {
+    if (!$('listDlg').open) return;
+    const srv = cur();
+    const body = $('listBody');
+    body.replaceChildren();
+    if (!msgs.length) {
+      body.append(el('p', 'sub', kind === 'pins' ? 'Nothing is pinned here yet. Hover over a message and press 📌 to pin it.' : `Nothing found for "${q}".`));
+      return;
+    }
+    for (const m of msgs) {
+      const item = el('div', 'list-item');
+      item.append(avatarEl(m, 'sm'));
+      const t = el('div', 'list-text');
+      const head = el('div', 'list-head');
+      const nm = el('b', '', m.name);
+      nm.style.color = m.color;
+      const chName = (srv.channels.find(c => c.id === m.ch) || {}).name;
+      head.append(nm, el('span', 'time', (kind === 'search' && chName && !isGroup(srv) ? '#' + chName + ' · ' : '') + fmtDay(m.ts) + ' ' + fmtTime(m.ts)));
+      t.append(head, contentEl(m, srv));
+      item.append(t);
+      const box = el('div', 'list-btns');
+      const jump = el('button', 'btn ghost', 'Jump');
+      jump.type = 'button';
+      jump.addEventListener('click', () => { $('listDlg').close(); jumpTo(m.id, m.ch); });
+      box.append(jump);
+      if (kind === 'pins' && (isGroup(srv) || can(srv, P.MESSAGES))) {
+        const un = el('button', 'btn ghost', 'Unpin');
+        un.type = 'button';
+        un.addEventListener('click', () => { sendTo(srv, { t: 'unpin', id: m.id }); item.remove(); });
+        box.append(un);
+      }
+      item.append(box);
+      body.append(item);
+    }
+  }
+
+  $('lbBtn').addEventListener('click', () => {
+    S.lb = null;
+    renderLb();
+    $('lbDlg').showModal();
+    sendScores();
+    setTimeout(() => sendTo(cur(), { t: 'lb' }), 300);
+  });
+  function renderLb() {
+    const tabs = $('lbTabs');
+    tabs.replaceChildren();
+    for (const [id, name] of BOARDS) {
+      const b = el('button', 'tab' + (S.lbTab === id ? ' on' : ''), name);
+      b.type = 'button';
+      b.addEventListener('click', () => { S.lbTab = id; renderLb(); });
+      tabs.append(b);
+    }
+    const list = $('lbList');
+    list.replaceChildren();
+    if (!S.lb) { list.append(el('li', 'sub', 'Loading…')); return; }
+    const board = BOARDS.find(b => b[0] === S.lbTab);
+    const rows = S.lbTab === 'trivia' ? S.lb.trivia : (S.lb.boards[S.lbTab] || []);
+    if (!rows.length) {
+      list.append(el('li', 'sub', S.lbTab === 'trivia' ? 'No trivia points yet. Type /trivia in a channel to start a question.' : `Nobody here has a ${board[1]} score yet. Play it, then open chat to share your best.`));
+      return;
+    }
+    rows.forEach((r, i) => {
+      const li = el('li', 'lb-row' + (S.me && r.pid === S.me.pid ? ' me' : ''));
+      li.append(el('span', 'lb-rank', ['🥇', '🥈', '🥉'][i] || String(i + 1)), avatarEl(r, 'sm'));
+      const nm = el('b', 'lb-name', r.name);
+      nm.style.color = r.color;
+      li.append(nm, el('span', 'lb-score', `${fmtNum(r.score)} ${board[2]}`));
+      list.append(li);
+    });
+  }
+
+  // ---------- sending images (servers only) ----------
   const IMG_TYPES = /^image\/(png|jpeg|gif|webp)$/;
   const GIF_MAX = 1024 * 1024;
   const STILL_MAX = 450 * 1024;
@@ -1437,7 +2120,7 @@
   async function sendImage(file) {
     const srv = cur();
     if (!file || !srv) return;
-    if (!srv.images) return notice('Images are turned off right now.');
+    if (!srv.images) return notice(isGroup(srv) ? "Images can't be sent in group DMs." : 'Images are turned off right now.');
     if (S.uploading) return notice('Hang on, still sending your last image.');
     if (!srv.ready) return notice("You're not connected right now.");
     if (srv.muted > Date.now()) return notice(`You're muted until ${fmtTime(srv.muted)}.`);
@@ -1451,7 +2134,7 @@
       slow: w => `You can send another image in ${Math.ceil((w || 1000) / 1000)}s.`,
       muted: () => `You're muted until ${fmtTime(srv.muted)}.`,
       off: 'Images are turned off right now.',
-      readonly: 'Only mods can post in this channel.',
+      readonly: 'Only staff can post in this channel.',
       offline: "You're not connected right now. Try again in a second.",
       banned: "You've been banned from chat.",
       closed: 'Chat is closed right now.',
@@ -1520,7 +2203,7 @@
     n.textContent = text;
     n.hidden = false;
     clearTimeout(noticeTimer);
-    noticeTimer = setTimeout(() => { n.hidden = true; }, 5000);
+    noticeTimer = setTimeout(() => { n.hidden = true; }, 6000);
   }
 
   function showBanner(text, actions, kind, owner) {
@@ -1544,7 +2227,7 @@
     t.textContent = text;
     t.hidden = false;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { t.hidden = true; }, 2600);
+    toastTimer = setTimeout(() => { t.hidden = true; }, 2800);
   }
 
   // ---------- HTTP calls ----------
@@ -1573,15 +2256,15 @@
   }
 
   // ---------- profile dialog ----------
-  const P = { avatar: '', color: '' };
+  const PF = { avatar: '', color: '' };
   function renderPreview() {
     const name = $('nameInput').value.trim() || 'You';
     const av = $('pvAv');
-    av.className = 'av big' + (P.avatar ? ' emoji' : '');
-    av.style.background = P.color;
-    av.textContent = P.avatar || name[0].toUpperCase();
+    av.className = 'av big' + (PF.avatar ? ' emoji' : '');
+    av.style.background = PF.color;
+    av.textContent = PF.avatar || name[0].toUpperCase();
     $('pvName').textContent = name;
-    $('pvName').style.color = P.color;
+    $('pvName').style.color = PF.color;
   }
 
   function openProfile(first) {
@@ -1593,10 +2276,15 @@
     $('accountSec').hidden = !me;
     $('profileOk').textContent = me ? 'Save' : 'Start chatting';
     $('nameInput').value = me ? me.name : load('chat-name', '');
-    P.avatar = me ? me.avatar || '' : EMOJI[Math.floor(Math.random() * EMOJI.length)];
-    P.color = me ? me.color : COLORS[Math.floor(Math.random() * COLORS.length)];
-    pickGrid($('avatarGrid'), ['', ...EMOJI], P.avatar, v => { P.avatar = v; renderPreview(); });
-    pickGrid($('colorGrid'), COLORS, P.color, v => { P.color = v; renderPreview(); }, true);
+    $('bioInput').value = me ? me.bio || '' : '';
+    $('statusSel').value = me ? me.status || 'online' : 'online';
+    $('showGame').checked = me ? me.showGame !== false : true;
+    $('notifSound').checked = !!S.notify.sound;
+    $('notifDesktop').checked = !!S.notify.desktop && 'Notification' in window && Notification.permission === 'granted';
+    PF.avatar = me ? me.avatar || '' : EMOJI[Math.floor(Math.random() * EMOJI.length)];
+    PF.color = me ? me.color : COLORS[Math.floor(Math.random() * COLORS.length)];
+    pickGrid($('avatarGrid'), ['', ...EMOJI], PF.avatar, v => { PF.avatar = v; renderPreview(); });
+    pickGrid($('colorGrid'), COLORS, PF.color, v => { PF.color = v; renderPreview(); }, true);
     $('profileErr').textContent = '';
     $('loginErr').textContent = '';
     $('loginCode').value = '';
@@ -1610,6 +2298,18 @@
   $('nameInput').addEventListener('input', renderPreview);
   $('profileDlg').addEventListener('cancel', e => { if (!S.me) e.preventDefault(); });
   $('profileCancel').addEventListener('click', () => $('profileDlg').close());
+  $('notifSound').addEventListener('change', e => { S.notify.sound = e.target.checked; save('chat-notify', S.notify); if (e.target.checked) beep(); });
+  $('notifDesktop').addEventListener('change', async e => {
+    if (e.target.checked && 'Notification' in window && Notification.permission !== 'granted') {
+      const p = await Notification.requestPermission().catch(() => 'denied');
+      if (p !== 'granted') { e.target.checked = false; toast('Notifications are blocked in your browser settings'); }
+    } else if (e.target.checked && !('Notification' in window)) {
+      e.target.checked = false;
+      toast("This browser can't show notifications");
+    }
+    S.notify.desktop = e.target.checked;
+    save('chat-notify', S.notify);
+  });
   $('profileForm').addEventListener('submit', async e => {
     e.preventDefault();
     const name = $('nameInput').value.replace(/\s+/g, ' ').trim();
@@ -1620,14 +2320,17 @@
     if (!CONFIGURED) { $('profileErr').textContent = "Chat isn't switched on yet."; return; }
     $('profileOk').disabled = true;
     try {
-      const { data } = await post('/chat/profile', { uid, name, color: P.color, avatar: P.avatar });
+      const { data } = await post('/chat/profile', {
+        uid, name, color: PF.color, avatar: PF.avatar,
+        bio: $('bioInput').value.trim(), status: $('statusSel').value, showGame: $('showGame').checked
+      });
       if (data.me) {
         save('chat-name', name);
         const first = !S.me;
         S.me = data.me;
         $('profileDlg').close();
         renderMe();
-        if (first) start();
+        if (first) { start(); sendScores(); }
       } else {
         $('profileErr').textContent = data.detail || (data.error === 'banned' ? "You've been banned from chat." : data.error === 'closed' ? 'Chat is closed right now.' : "Couldn't save. Try again.");
       }
@@ -1679,7 +2382,7 @@
   function openAdd(tab) {
     if (!CONFIGURED) return toast("Chat isn't switched on yet");
     if (!S.me) return openProfile(true);
-    $('srvName').value = S.me ? `${S.me.name}'s server` : '';
+    $('srvName').value = `${S.me.name}'s server`;
     newIcon = EMOJI[Math.floor(Math.random() * EMOJI.length)];
     pickGrid($('iconGrid'), EMOJI, newIcon, v => { newIcon = v; });
     $('createErr').textContent = '';
@@ -1706,7 +2409,7 @@
       const { data } = await post('/chat/create', { uid, name, icon: newIcon });
       if (data.code) {
         $('addDlg').close();
-        if (!S.servers.has(data.code)) connectServer(newServer(data.code, name, newIcon));
+        if (!S.servers.has(data.code)) connectServer(newServer(data.code, name, newIcon, 'server'));
         S.pendingGo = data.code;
         go(data.code);
         toast(`Server made. Its code is ${data.code}`);
@@ -1736,7 +2439,7 @@
     if (!CODE_RE.test(code)) { $('joinErr').textContent = 'Codes are 6 letters and numbers, like K7QX2M.'; return; }
     if (S.servers.has(code) && !S.servers.get(code).viewOnly) { $('addDlg').close(); return go(code); }
     $('joinErr').textContent = '';
-    const srv = S.servers.get(code) || newServer(code, code, '');
+    const srv = S.servers.get(code) || newServer(code, code, '', 'server');
     srv.joining = true;
     srv.viewOnly = false;
     S.pendingGo = code;
@@ -1744,20 +2447,66 @@
     connectServer(srv);
   });
 
-  // ---------- server settings ----------
+  // ---------- group DMs ----------
+  let groupFor = null; // the group a friend is being added to, or null for a new group
+  function openGroupDlg(srv) {
+    groupFor = srv || null;
+    $('groupDlg').querySelector('h2').textContent = srv ? `Add a friend to ${srv.name}` : 'New group DM';
+    $('groupName').hidden = !!srv;
+    $('groupDlg').querySelector('label[for="groupName"]').hidden = !!srv;
+    $('groupName').value = '';
+    $('groupErr').textContent = '';
+    const pick = $('groupPick');
+    pick.replaceChildren();
+    const friends = [...S.friends.values()].filter(f => !srv || !srv.members.has(f.pid));
+    if (!friends.length) pick.append(el('p', 'sub', srv ? 'All your friends are already in this group.' : 'Add some friends first. Click someone\'s name in a server and choose "Add friend".'));
+    for (const f of friends) {
+      const chip = el('button', 'chip');
+      chip.type = 'button';
+      chip.dataset.pid = f.pid;
+      chip.append(avatarEl(f, 'xs'), document.createTextNode(f.name));
+      chip.addEventListener('click', () => {
+        if (srv) for (const c of pick.children) if (c !== chip) c.classList.remove('on');
+        chip.classList.toggle('on');
+      });
+      pick.append(chip);
+    }
+    $('groupDlg').showModal();
+  }
+  $('newGroupBtn').addEventListener('click', () => openGroupDlg(null));
+  $('newGroupBtn2').addEventListener('click', () => openGroupDlg(null));
+  $('groupForm').addEventListener('submit', e => {
+    e.preventDefault();
+    const pids = [...$('groupPick').querySelectorAll('.chip.on')].map(c => c.dataset.pid);
+    if (!pids.length) { $('groupErr').textContent = 'Pick at least one friend.'; return; }
+    if (groupFor) {
+      sendTo(groupFor, { t: 'group-add', pid: pids[0] });
+      $('groupDlg').close();
+    } else {
+      if (pids.length > 9) { $('groupErr').textContent = 'Group DMs can have at most 10 people.'; return; }
+      sendTo(S.user, { t: 'group-new', pids, name: $('groupName').value.trim() });
+      $('groupDlg').close();
+    }
+  });
+
+  // ---------- server settings and roles ----------
   let editIcon = '';
   function openSrvSettings() {
     const srv = cur();
-    if (!srv || !isMod(srv)) return;
+    if (!srv) return;
     const own = isOwner(srv);
     $('srvOwnerSec').hidden = !own;
     $('srvEditName').value = srv.name;
     editIcon = srv.icon;
     pickGrid($('srvIconGrid'), EMOJI, editIcon, v => { editIcon = v; });
     $('srvLocked').checked = !!(srv.info && srv.info.locked);
+    $('srvLocked').closest('label').hidden = !can(srv, P.SERVER);
     $('srvDangerSec').hidden = !own;
+    $('rolesSec').hidden = !can(srv, P.ROLES);
+    $('srvBans').closest('section').hidden = !can(srv, P.MEMBERS);
+    renderRoles();
     $('srvBans').replaceChildren(el('li', 'none', 'Loading…'));
-    sendTo(srv, { t: 'bans' });
+    if (can(srv, P.MEMBERS)) sendTo(srv, { t: 'bans' });
     $('srvDlg').showModal();
   }
   $('srvForm').addEventListener('submit', e => {
@@ -1768,9 +2517,72 @@
       sendTo(srv, { t: 'srv-edit', name: $('srvEditName').value.trim(), icon: editIcon });
     }
     const locked = $('srvLocked').checked;
-    if (locked !== !!(srv.info && srv.info.locked)) sendTo(srv, { t: 'lock', on: locked });
+    if (can(srv, P.SERVER) && locked !== !!(srv.info && srv.info.locked)) sendTo(srv, { t: 'lock', on: locked });
     $('srvDlg').close();
   });
+
+  function renderRoles() {
+    const srv = cur();
+    const ul = $('roleList');
+    ul.replaceChildren();
+    if (!srv) return;
+    if (!srv.roles.length) { ul.append(el('li', 'none', 'No roles yet.')); return; }
+    const mine = levelOf(srv, meIn(srv));
+    for (const r of srv.roles) {
+      const li = el('li', 'role-row');
+      const dot = el('span', 'chip-dot');
+      dot.style.background = r.color;
+      const count = [...srv.members.values()].filter(u => (u.roles || []).includes(r.id)).length;
+      const name = el('span', 'role-name');
+      name.append(dot, document.createTextNode(r.name), el('span', 'sub', ` · ${count} ${count === 1 ? 'person' : 'people'}`));
+      li.append(name);
+      if (isOwner(srv) || r.pos + 1000 < mine) {
+        const box = el('span', 'role-btns');
+        for (const [label, title, fn] of [['↑', 'Move up', () => sendTo(srv, { t: 'role-move', id: r.id, dir: -1 })], ['↓', 'Move down', () => sendTo(srv, { t: 'role-move', id: r.id, dir: 1 })], ['Edit', 'Edit role', () => openRole(r)]]) {
+          const b = el('button', 'btn ghost', label);
+          b.type = 'button';
+          b.title = title;
+          b.addEventListener('click', fn);
+          box.append(b);
+        }
+        li.append(box);
+      }
+      ul.append(li);
+    }
+  }
+  $('roleNew').addEventListener('click', () => openRole(null));
+
+  let editingRole = null, roleColor = ROLE_COLORS[6];
+  function openRole(r) {
+    const srv = cur();
+    editingRole = r;
+    $('roleDlg').querySelector('h2').textContent = r ? `Edit ${r.name}` : 'New role';
+    $('roleName').value = r ? r.name : '';
+    roleColor = r ? r.color : ROLE_COLORS[Math.floor(Math.random() * ROLE_COLORS.length)];
+    pickGrid($('roleColors'), ROLE_COLORS, ROLE_COLORS.includes(roleColor) ? roleColor : null, v => { roleColor = v; }, true);
+    $('roleHoist').checked = r ? r.hoist : true;
+    const mine = myPerms(srv);
+    for (const cb of $('roleDlg').querySelectorAll('[data-perm]')) {
+      const bit = +cb.dataset.perm;
+      cb.checked = r ? !!(r.perms & bit) : false;
+      cb.disabled = !(mine & bit); // can't hand out what you don't have
+    }
+    $('roleDel').hidden = !r;
+    $('roleDlg').showModal();
+    $('roleName').focus();
+  }
+  $('roleForm').addEventListener('submit', e => {
+    e.preventDefault();
+    let perms = 0;
+    for (const cb of $('roleDlg').querySelectorAll('[data-perm]')) if (cb.checked) perms |= +cb.dataset.perm;
+    const body = { name: $('roleName').value.trim() || 'New role', color: roleColor, perms, hoist: $('roleHoist').checked };
+    sendTo(cur(), editingRole ? { t: 'role-edit', id: editingRole.id, ...body } : { t: 'role-new', ...body });
+    $('roleDlg').close();
+  });
+  $('roleDel').addEventListener('click', () => {
+    if (editingRole && confirm(`Delete the ${editingRole.name} role? Everyone loses it.`)) { sendTo(cur(), { t: 'role-del', id: editingRole.id }); $('roleDlg').close(); }
+  });
+
   function renderSrvBans(list) {
     const ul = $('srvBans');
     ul.replaceChildren();
@@ -1792,20 +2604,47 @@
     if (typed && typed.toUpperCase().trim() === srv.code) { sendTo(srv, { t: 'srv-del' }); $('srvDlg').close(); }
   });
 
-  // ---------- channel settings ----------
+  // ---------- channel and category settings ----------
   let editingCh = null;
-  function openChannel(ch) {
+  function fillCats(sel, current) {
     const srv = cur();
-    if (!srv || !isMod(srv)) return;
+    sel.replaceChildren();
+    const none = el('option', '', 'No category');
+    none.value = '';
+    sel.append(none);
+    for (const k of srv.cats) { const o = el('option', '', k.name); o.value = k.id; sel.append(o); }
+    sel.value = current ? String(current) : '';
+  }
+  function openChannel(ch, catId) {
+    const srv = cur();
+    if (!srv || !can(srv, P.CHANNELS)) return;
     editingCh = ch;
     $('chanDlgTitle').textContent = ch ? `#${ch.name} settings` : 'Create a channel';
     $('chanName').value = ch ? ch.name : '';
     $('chanMore').hidden = !ch;
     $('chanOk').textContent = ch ? 'Save' : 'Create';
+    fillCats($('chanCat'), ch ? ch.cat : catId);
     if (ch) {
       $('chanReadonly').checked = ch.readonly;
+      $('chanPrivate').checked = ch.private;
       $('chanSlow').value = String(ch.slow || 0);
       $('chanDel').disabled = srv.channels.length <= 1;
+      const box = $('chanRoles');
+      box.replaceChildren();
+      if (!srv.roles.length) box.append(el('span', 'sub', 'Make roles in Server settings first.'));
+      for (const r of srv.roles) {
+        const chip = el('button', 'chip' + ((ch.roles || []).includes(r.id) ? ' on' : ''));
+        chip.type = 'button';
+        chip.dataset.role = r.id;
+        const dot = el('span', 'chip-dot');
+        dot.style.background = r.color;
+        chip.append(dot, document.createTextNode(r.name));
+        chip.addEventListener('click', () => chip.classList.toggle('on'));
+        box.append(chip);
+      }
+      const sync = () => { box.hidden = !$('chanPrivate').checked; };
+      $('chanPrivate').onchange = sync;
+      sync();
     }
     $('chanDlg').showModal();
     $('chanName').focus();
@@ -1815,11 +2654,12 @@
     const srv = cur();
     if (!srv) return;
     const name = $('chanName').value;
-    if (!editingCh) sendTo(srv, { t: 'chan-new', name });
+    const cat = $('chanCat').value ? +$('chanCat').value : null;
+    if (!editingCh) sendTo(srv, { t: 'chan-new', name, cat });
     else {
       const ch = editingCh;
-      const ro = $('chanReadonly').checked;
-      if (name.trim() !== ch.name || ro !== ch.readonly) sendTo(srv, { t: 'chan-edit', ch: ch.id, name, readonly: ro });
+      const roles = [...$('chanRoles').querySelectorAll('.chip.on')].map(c => +c.dataset.role);
+      sendTo(srv, { t: 'chan-edit', ch: ch.id, name, readonly: $('chanReadonly').checked, cat, private: $('chanPrivate').checked, roles });
       const slow = +$('chanSlow').value;
       if (slow !== (ch.slow || 0)) sendTo(srv, { t: 'slow', ch: ch.id, secs: slow });
     }
@@ -1836,21 +2676,109 @@
   $('addChanBtn').addEventListener('click', () => openChannel(null));
   $('chanToolsBtn').addEventListener('click', () => { const ch = curChannel(); if (ch) openChannel(ch); });
 
+  let editingCat = null;
+  function openCat(k) {
+    editingCat = k;
+    $('catTitle').textContent = k ? `${k.name} settings` : 'New category';
+    $('catName').value = k ? k.name : '';
+    $('catMore').hidden = !k;
+    $('catDlg').showModal();
+    $('catName').focus();
+  }
+  $('catForm').addEventListener('submit', e => {
+    e.preventDefault();
+    const name = $('catName').value.trim();
+    if (!name) return;
+    sendTo(cur(), editingCat ? { t: 'cat-edit', id: editingCat.id, name } : { t: 'cat-new', name });
+    $('catDlg').close();
+  });
+  $('catUp').addEventListener('click', () => editingCat && sendTo(cur(), { t: 'cat-move', id: editingCat.id, dir: -1 }));
+  $('catDown').addEventListener('click', () => editingCat && sendTo(cur(), { t: 'cat-move', id: editingCat.id, dir: 1 }));
+  $('catDel').addEventListener('click', () => {
+    if (editingCat && confirm(`Delete the ${editingCat.name} category? Its channels stay, without a category.`)) { sendTo(cur(), { t: 'cat-del', id: editingCat.id }); $('catDlg').close(); }
+  });
+
+  // ---------- sharing a game invite (from a game's "Share to chat" button) ----------
+  const shareParam = (() => {
+    const v = new URLSearchParams(location.search).get('share') || '';
+    const [game, code] = v.split(':');
+    return INVITE_GAMES[game] && /^\d{6}$/.test(code || '') ? { game, code } : null;
+  })();
+
+  function finishShare() {
+    $('shareDlg').close();
+    const url = new URL(location.href);
+    url.searchParams.delete('share');
+    history.replaceState(null, '', url);
+  }
+
+  function renderShare() {
+    const box = $('shareList');
+    box.replaceChildren();
+    const inv = shareParam;
+    $('shareTitle').textContent = `Invite people to ${INVITE_GAMES[inv.game].name} (room ${inv.code})`;
+    const row = (icon, label, sub, fn) => {
+      const b = el('button', 'share-row');
+      b.type = 'button';
+      b.append(el('span', 'share-ico', icon));
+      const t = el('span', 'share-text');
+      t.append(el('b', '', label));
+      if (sub) t.append(el('span', 'sub', sub));
+      b.append(t);
+      b.addEventListener('click', fn);
+      box.append(b);
+    };
+    let any = false;
+    for (const code of S.order) {
+      const srv = S.servers.get(code);
+      if (!srv || !srv.ready) continue;
+      const post = orderedChannels(srv).filter(c => !c.readonly || isStaff(srv));
+      for (const ch of isGroup(srv) ? post.slice(0, 1) : post) {
+        any = true;
+        row(isGroup(srv) ? '👥' : srv.icon || '#', isGroup(srv) ? srv.name : `${srv.name} · #${ch.name}`, isGroup(srv) ? 'Group DM' : '', () => {
+          if (sendTo(srv, { t: 'invite', ch: ch.id, game: inv.game, code: inv.code })) { toast('Invite sent'); finishShare(); go(srv.code, ch.id); }
+        });
+      }
+    }
+    const people = new Map();
+    for (const c of S.dms.values()) people.set(c.pid, c);
+    for (const f of S.friends.values()) if (!people.has(f.pid)) people.set(f.pid, f);
+    for (const p of people.values()) {
+      any = true;
+      row(p.avatar || '💬', p.name, 'Direct message', () => {
+        if (S.dms.has(p.pid)) {
+          if (sendTo(S.user, { t: 'dm-invite', pid: p.pid, game: inv.game, code: inv.code })) { toast('Invite sent'); finishShare(); goHome(p.pid); }
+        } else {
+          S.pendingInvite = { pid: p.pid, ...inv };
+          sendTo(S.user, { t: 'dm-open', pid: p.pid });
+          finishShare();
+        }
+      });
+    }
+    if (!any) box.append(el('p', 'sub', S.order.length ? 'Loading your servers…' : 'Join or create a server first, or add some friends.'));
+  }
+
   // ---------- header and general buttons ----------
   $('homeBtn').addEventListener('click', () => goHome(S.view.kind === 'home' ? S.view.dm : null));
-  $('srvMenuBtn').addEventListener('click', e => { e.stopPropagation(); if (cur()) openSrvMenu(); });
+  $('friendsBtn').addEventListener('click', goFriends);
+  $('srvMenuBtn').addEventListener('click', e => { e.stopPropagation(); const srv = cur(); if (srv && !isGroup(srv)) openSrvMenu($('srvMenuBtn')); });
+  $('title').addEventListener('click', e => { const srv = cur(); if (srv && isGroup(srv)) { e.stopPropagation(); openSrvMenu($('title')); } });
   $('membersBtn').addEventListener('click', () => $('app').classList.toggle('no-people'));
   $('drawerBtn').addEventListener('click', () => $('app').classList.toggle('drawer'));
   $('scrim').addEventListener('click', () => $('app').classList.remove('drawer'));
   $('newMsgs').addEventListener('click', () => { scrollDown(); markRead(); });
+  $('presentBar').addEventListener('click', () => requestHistory());
   $('log').addEventListener('scroll', () => {
-    if (nearBottom()) { $('newMsgs').hidden = true; markRead(); }
+    if (nearBottom()) {
+      $('newMsgs').hidden = true;
+      if (S.newer) loadNewer(); else markRead();
+    }
     if ($('log').scrollTop < 60) loadOlder();
   });
   for (const b of document.querySelectorAll('[data-close]')) b.addEventListener('click', () => b.closest('dialog').close());
 
   document.addEventListener('click', e => {
-    if (!e.target.closest('.menu') && !e.target.closest('[aria-haspopup]') && !e.target.closest('.acts') && !e.target.closest('.name') && !e.target.closest('.mem') && !e.target.closest('.av') && !e.target.closest('.join b')) closeMenus();
+    if (!e.target.closest('.menu') && !e.target.closest('[aria-haspopup]') && !e.target.closest('.acts') && !e.target.closest('.name') && !e.target.closest('.mem') && !e.target.closest('.av') && !e.target.closest('.join b') && !e.target.closest('#title')) closeMenus();
   });
   document.addEventListener('keydown', e => {
     if (e.key !== 'Escape') return;
@@ -1860,6 +2788,7 @@
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') return;
     markRead();
+    sendScores();
     // Phones drop connections in the background; reconnect straight away when you come back.
     if (!S.user.ws && !S.user.refused) { S.user.retries = 0; connectUser(); }
     for (const srv of S.servers.values()) if (!srv.ws && !srv.refused) { srv.retries = 0; connectServer(srv); }
@@ -1896,13 +2825,22 @@
   function modOpen(code) {
     $('modDlg').close();
     let srv = S.servers.get(code);
-    if (!srv) { srv = newServer(code, code, ''); srv.viewOnly = true; connectServer(srv); }
+    if (!srv) { srv = newServer(code, code, '', 'server'); srv.viewOnly = true; connectServer(srv); }
     S.pendingGo = srv.ready ? null : code;
     go(code);
   }
 
   function emptyRow(tbody, text, cols) {
     const tr = el('tr', 'none'); const td = el('td', '', text); td.colSpan = cols; tr.append(td); tbody.append(tr);
+  }
+
+  function reportText(r) {
+    const d = parse(r.body);
+    if (r.kind === 'poll') return `[poll] ${d.q || ''} · ${(d.o || []).join(' / ')}`;
+    if (r.kind === 'sticker') return `[sticker: ${r.body}]`;
+    if (r.kind === 'invite') return `[game invite: ${r.body}]`;
+    if (r.kind === '8ball') return `[8-ball] ${d.q || ''}`;
+    return r.body;
   }
 
   function renderMod(st) {
@@ -1938,17 +2876,20 @@
         im.src = a.href;
         a.append(im);
         what.append(a);
-      } else if (r.kind === 'sticker') what.textContent = `[sticker: ${r.body}]`;
-      else what.textContent = r.body;
-      const where = r.srv === 'dm' ? (r.ch || 'DM') : `${srvName(r.srv)}${r.ch ? ' #' + r.ch : ''}`;
+      } else what.textContent = reportText(r);
+      const isServer = r.srv !== 'dm' && st.servers.some(x => x.code === r.srv);
+      const where = r.srv === 'dm' ? (r.ch || 'DM') : isServer ? `${srvName(r.srv)}${r.ch ? ' #' + r.ch : ''}` : (r.ch || 'Group DM');
       tr.append(el('td', '', r.name || '?'), what, el('td', '', where), el('td', '', String(r.n)));
       const td = el('td');
       if (r.srv !== 'dm') {
-        const open = el('button', 'btn ghost', 'Open');
-        open.addEventListener('click', () => modOpen(r.srv));
+        if (isServer) {
+          const open = el('button', 'btn ghost', 'Open');
+          open.addEventListener('click', () => modOpen(r.srv));
+          td.append(open);
+        }
         const del = el('button', 'btn danger', 'Delete');
         del.addEventListener('click', () => refreshMod('delmsg', { rid: r.rid }));
-        td.append(open, del);
+        td.append(del);
       }
       if (r.pid) {
         const ban = el('button', 'btn danger', 'Ban');
@@ -1966,7 +2907,7 @@
 
     const srvs = $('modServers');
     srvs.replaceChildren();
-    $('modSrvCount').textContent = `· ${st.servers.length}`;
+    $('modSrvCount').textContent = `· ${st.servers.length} (plus ${st.groups || 0} group DMs)`;
     if (!st.servers.length) emptyRow(srvs, 'No servers yet.', 6);
     for (const s of st.servers) {
       const tr = el('tr');
@@ -2040,8 +2981,9 @@
     const last = load('chat-last', null);
     if (last && last.kind === 'srv' && S.servers.has(last.code)) go(last.code);
     else if (last && last.kind === 'home' && last.dm && S.dms.has(last.dm)) goHome(last.dm);
-    else if (S.order.length) go(S.order[0]);
+    else if (S.order.some(c => !isGroup(S.servers.get(c)))) go(S.order.find(c => !isGroup(S.servers.get(c))));
     else goHome();
+    if (shareParam) { renderShare(); $('shareDlg').showModal(); }
   }
 
   let wide = innerWidth > 1100;

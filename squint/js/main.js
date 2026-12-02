@@ -304,7 +304,7 @@
         <label class="check"><input type="checkbox" id="sOnly"${s.customOnly ? " checked" : ""}${dis}> Use custom words only</label></div>
       <div class="lobby-foot full">
         ${own ? `<button class="btn green big" id="startBtn">Start!</button>` : `<p class="wait">Waiting for the room owner to start the game…</p>`}
-        <div class="invite"><span>Room code</span><b>${esc(Net.code)}</b><button class="btn blue small" id="copyBtn" type="button">Copy invite link</button></div>
+        <div class="invite"><span>Room code</span><b>${esc(Net.code)}</b><button class="btn blue small" id="copyBtn" type="button">Copy invite link</button><button class="btn small" id="chatShareBtn" type="button">Share to chat</button></div>
       </div></div>`;
     if (own) {
       const map = { sPlayers: "maxPlayers", sTime: "drawTime", sRounds: "rounds", sMode: "mode", sCount: "wordCount", sHints: "hints" };
@@ -317,6 +317,8 @@
         Net.send({ t: "start" });
       });
     }
+    // Opens chat in a new tab (so this room stays open) with a "send this invite to…" picker.
+    $("#chatShareBtn").addEventListener("click", () => window.open("../chat/index.html?share=squint:" + encodeURIComponent(Net.code), "_blank"));
     $("#copyBtn").addEventListener("click", async () => {
       const link = Net.inviteLink();
       try { await navigator.clipboard.writeText(link); toast("Invite link copied!"); }

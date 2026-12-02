@@ -1,31 +1,35 @@
 // Chat for simeonmes.github.io/games, set up like Discord: servers joined with a 6-character
-// code, each with text channels, roles and a member list, plus direct messages.
-// Runs in the same free Cloudflare Worker as the view counter (see worker.js).
+// code, with channels, categories, custom roles and private channels; friends, DMs and group
+// DMs; pins, search, polls, slash commands, a trivia bot, game invites, "playing" status and
+// leaderboards from the site's games. Runs in the same free Cloudflare Worker as the view
+// counter (see worker.js).
 //
-//   GET  /chat/ws/user?uid=…[&admin=KEY]                  WebSocket to your own profile: your
-//                                                          server list, DMs and blocked people
-//   GET  /chat/ws/srv?code=…&uid=…[&join=1][&admin=KEY]   WebSocket into one server (every channel)
-//   POST /chat/profile  {"uid", "name", "color", "avatar"} Saves your profile
+//   GET  /chat/ws/user?uid=…[&admin=KEY]                  WebSocket to your own profile: server
+//                                                          list, friends, DMs, blocks
+//   GET  /chat/ws/play?uid=…&game=…                        Held open by site.js on a game page, so
+//                                                          others see "Playing …"
+//   GET  /chat/ws/srv?code=…&uid=…[&join=1][&admin=KEY]   WebSocket into one server or group DM
+//   POST /chat/profile  {"uid", "name", "color", "avatar", "bio", "status", "showGame"}
 //   POST /chat/create   {"uid", "name", "icon"}            Makes a server → {"code": …}
 //   POST /chat/img?code=…&ch=…&uid=…   (image bytes)       Posts an image to a channel
 //   GET  /chat/img/CODE/ID                                 An image
 //   POST /chat/admin    {"key", "action", …}               Mod panel (needs CHAT_ADMIN_KEY)
 //
 // ChatHub (one object): the list of servers, site-wide bans, reports, the on/off switches.
-// ChatServer (one per server): channels, messages, reactions, members, roles, server bans.
-// ChatUser (one per person): profile, which servers they're in, DMs, who they've blocked.
-// Every rule (the filter, slow-downs, mutes, bans, who may do what) is checked here; the page
-// only shows things and sends what you type.
+// ChatServer (one per server or group DM): channels, messages, members, roles, everything inside.
+// ChatUser (one per person): profile, server list, friends, DMs, blocks, best game scores.
+// Every rule is checked here; the page only shows things and sends what you type.
 //
 // People are told apart by a random secret their browser keeps (uid), which doubles as their
-// recovery code. The server only ever shares a hash of it (pid), so nobody can copy someone
-// else's id. IP addresses are stored only as salted hashes and are never sent to anyone.
+// recovery code. The server only ever shares a hash of it (pid). IP addresses are stored only
+// as salted hashes and are never sent to anyone.
 
 import { DurableObject } from 'cloudflare:workers';
 import { checkText, cleanText } from './filter.js';
+import { TRIVIA, EIGHT_BALL } from './trivia.js';
 
 const SALT = 'games-chat-v1';
-const KEEP = 500;                    // messages kept per channel
+const KEEP = 500;                    // messages kept per channel (pinned ones are always kept)
 const PAGE = 50;                     // messages sent per history request
 const DM_KEEP = 300;                 // messages kept per DM conversation
 const MAX_LEN = 400;                 // characters per message
@@ -33,9 +37,16 @@ const GAP_MS = 1200;                 // at most one message per 1.2 s (more with
 const BURST_N = 8, BURST_MS = 15000; // more than 8 in 15 s → muted for 2 minutes
 const MAX_MEMBERS = 100;             // people per server
 const MAX_JOINED = 10;               // servers one person can be in
+const MAX_GROUPS = 20;               // group DMs one person can be in
+const GROUP_SIZE = 10;               // people per group DM
 const MAX_OWNED = 3;                 // servers one person can own
 const MAX_SERVERS = 300;
+const MAX_GROUPS_SITE = 1000;
 const MAX_CHANNELS = 15;
+const MAX_CATS = 8;
+const MAX_ROLES = 15;
+const MAX_PINS = 50;                 // per channel
+const MAX_FRIENDS = 50;
 const TABS = 4;                      // connections per person per server
 const IDLE_MS = 30 * 86400e3;        // servers nobody has used for 30 days are deleted
 const CREATE_GAP_MS = 2 * 60e3;      // one new server per person every 2 minutes
@@ -47,18 +58,31 @@ const IMG_GAP_MS = 15000;            // one image every 15 s per person
 const REPORT_HIDE = 3;               // reports from 3 different people remove a message
 const REPORTS_PER_MIN = 10;
 const TYPING_MS = 2500;
+const TRIVIA_MS = 45000;             // time to answer a trivia question
 const SLOW_STEPS = [0, 5, 10, 30, 60];
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O or 1/I mix-ups
 const CODE_RE = /^[A-HJ-NP-Z2-9]{6}$/;
 const UID_RE = /^[a-z0-9]{16,40}$/;
 const PID_RE = /^[0-9a-f]{12}$/;
+const HEX_RE = /^#[0-9a-f]{6}$/i;
 const STICKERS = new Set(['gg', 'lol', 'w', 'l', 'hype', 'dead', 'noway', 'goat', 'brain', 'sheesh', 'letsgo', 'brb', 'glhf', 'bruh', 'nice', 'nooo']);
 const REACTS = new Set(['up', 'heart', 'lol', 'wow', 'sad', 'fire', 'skull', 'eyes']);
 const COLORS = ['#ff8a80', '#ffb74d', '#ffd54f', '#aed581', '#4dd0e1', '#64b5f6', '#a5b4ff', '#ce93d8', '#f48fb1', '#80cbc4', '#e6c39a', '#9be7ff'];
 // Avatars and server icons. Keep in step with EMOJI in chat/js/chat.js.
 const EMOJI = new Set(['🎮', '👾', '🐱', '🐶', '🦊', '🐸', '🐼', '🦄', '🐲', '🐙', '🦈', '🐝', '🍕', '🍩', '🌮', '🍉', '⚽', '🏀', '🏈', '🎸', '🎧', '🎨', '📚', '🚀', '🌙', '⭐', '🔥', '🌈', '💎', '👑', '🤖', '👻', '💀', '🎃', '🍀', '🌊', '⚡', '❄️', '🍔', '🧃']);
-const RESERVED = /(admin|moderator|^mod$|^mods$|staff|official|system|server|owner)/i;
-const RANK = { admin: 4, owner: 3, mod: 2, '': 1 };
+const RESERVED = /(admin|moderator|^mod$|^mods$|staff|official|system|server|owner|chatbot)/i;
+const STATUSES = new Set(['online', 'away', 'dnd']);
+// Game folders on the site, for "Playing …". The page has the display names.
+const GAMES = new Set(['rocket-league', 'brawl-arena', 'mount-veil', 'moto-x3m', 'skyward', 'idle-miner', 'pack-rips', 'krillion', 'squint']);
+// Leaderboards the chat page can fill in from the games' own saves.
+const BOARDS = new Set(['krillion', 'motox3m', 'skyward', 'idleminer', 'mountveil']);
+const INVITE_RE = /^(squint|krillion):\d{6}$/;
+const BOT = { pid: '000000000000', name: 'Chatbot', color: '#9be7ff', avatar: '🤖', role: 'bot' };
+
+// What a role can let someone do. Owners and site mods can do everything.
+const P = { CHANNELS: 1, MESSAGES: 2, MEMBERS: 4, ROLES: 8, SERVER: 16 };
+const ALL = 31;
+const MOD_PERMS = P.CHANNELS | P.MESSAGES | P.MEMBERS | P.SERVER;
 
 // ---------- helpers ----------
 
@@ -94,11 +118,13 @@ function cleanName(raw) {
   return { name };
 }
 
-function cleanServerName(raw) {
-  const name = cleanText(raw);
-  if (name.length < 2 || name.length > 30) return { error: 'Server names need 2 to 30 characters.' };
-  if (checkText(name)) return { error: "That name isn't allowed." };
-  return { name };
+// Short free text (server names, bios, role names, poll options): tidied, length-checked, filtered.
+function cleanShort(raw, min, max, what) {
+  const s = cleanText(raw);
+  if (s.length < min || s.length > max) return { error: min ? `${what} need ${min} to ${max} characters.` : `${what} can be up to ${max} characters.` };
+  const bad = s && checkText(s);
+  if (bad) return { error: bad === 'link' ? "Links aren't allowed." : "That isn't allowed." };
+  return { text: s };
 }
 
 function cleanChannelName(raw) {
@@ -122,14 +148,19 @@ function sniff(b) {
 }
 
 const randomHex = bytes => Array.from(crypto.getRandomValues(new Uint8Array(bytes)), b => b.toString(16).padStart(2, '0')).join('');
+const randInt = n => crypto.getRandomValues(new Uint32Array(1))[0] % n;
 
 async function readJson(req) {
   try { return JSON.parse(await req.text()) || {}; } catch (e) { return {}; }
 }
 
-// What someone wants to post: a sticker, or text that's been tidied up.
+// What someone wants to post: a sticker, a game invite, or text that's been tidied up.
 function readBody(m) {
   if (m.t === 'sticker' || m.t === 'dm-sticker') return STICKERS.has(m.id) ? { kind: 'sticker', body: m.id } : null;
+  if (m.t === 'invite' || m.t === 'dm-invite') {
+    const body = `${m.game}:${m.code}`;
+    return INVITE_RE.test(body) ? { kind: 'invite', body } : null;
+  }
   const body = cleanText(m.text);
   if (!body) return null;
   if (body.length > MAX_LEN) return { error: 'long' };
@@ -153,6 +184,19 @@ function flood(a, key, now, gap) {
   return null;
 }
 
+// "The Moon!" → "moon", for trivia answers.
+const normAnswer = s => String(s || '').toLowerCase().replace(/^\s*(the|a|an)\s+/, '').replace(/[^\p{L}\p{N}]/gu, '');
+
+function cleanScores(s) {
+  const out = {};
+  if (!s || typeof s !== 'object') return out;
+  for (const [k, v] of Object.entries(s)) {
+    const n = Math.floor(+v);
+    if (BOARDS.has(k) && Number.isFinite(n) && n > 0 && n < 1e15) out[k] = n;
+  }
+  return out;
+}
+
 // Common bits for the three kinds of Durable Object.
 class Base extends DurableObject {
   constructor(ctx, env) {
@@ -162,6 +206,10 @@ class Base extends DurableObject {
   rows(q, ...args) { return this.sql.exec(q, ...args).toArray(); }
   get(k) { const r = this.rows('SELECT v FROM meta WHERE k = ?', k)[0]; return r ? r.v : null; }
   set(k, v) { this.sql.exec('INSERT OR REPLACE INTO meta VALUES (?, ?)', k, String(v)); }
+  // Adds a column to a table made by an older version of this code.
+  addColumn(table, col, def) {
+    if (!this.rows(`PRAGMA table_info(${table})`).some(c => c.name === col)) this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
+  }
   sockets(except) {
     return this.ctx.getWebSockets().filter(ws => ws !== except && ws.readyState === WebSocket.OPEN && ws.deserializeAttachment());
   }
@@ -187,7 +235,7 @@ class Base extends DurableObject {
     this.gone(a);
   }
   parse(ws, raw) {
-    if (typeof raw !== 'string' || raw.length > 2000) return null;
+    if (typeof raw !== 'string' || raw.length > 3000) return null;
     let m;
     try { m = JSON.parse(raw); } catch (e) { return null; }
     if (!m || typeof m !== 'object') return null;
@@ -205,18 +253,18 @@ export async function handleChat(req, env, url, cors, originOk) {
   const json = (body, status = 200) => Response.json(body, { status, headers: { ...cors, 'Cache-Control': 'no-store' } });
   const pidOf = uid => UID_RE.test(uid || '') ? hash('uid:' + uid, 6) : null;
 
-  if (url.pathname === '/chat/ws/user' || url.pathname === '/chat/ws/srv') {
+  if (url.pathname === '/chat/ws/user' || url.pathname === '/chat/ws/srv' || url.pathname === '/chat/ws/play') {
     if (req.headers.get('Upgrade') !== 'websocket') return new Response('expected websocket', { status: 426 });
     if (!originOk) return new Response('forbidden', { status: 403 });
-    const isSrv = url.pathname === '/chat/ws/srv';
+    const kind = url.pathname.slice(9);
     const code = url.searchParams.get('code') || '';
     const pid = await pidOf(url.searchParams.get('uid'));
-    if (!pid || (isSrv && !CODE_RE.test(code))) return refuse('bad');
+    if (!pid || (kind === 'srv' && !CODE_RE.test(code)) || (kind === 'play' && !GAMES.has(url.searchParams.get('game')))) return refuse('bad');
 
     let admin = false;
     const key = url.searchParams.get('admin');
-    if (key) admin = await hub.adminTry(ip, await sameKey(key, env.CHAT_ADMIN_KEY));
-    const gate = await hub.gate(ip, pid, isSrv ? code : null, admin);
+    if (key && kind !== 'play') admin = await hub.adminTry(ip, await sameKey(key, env.CHAT_ADMIN_KEY));
+    const gate = await hub.gate(ip, pid, kind === 'srv' ? code : null, admin);
     if (!gate.ok) return refuse(gate.reason);
 
     url.searchParams.delete('admin');
@@ -226,7 +274,8 @@ export async function handleChat(req, env, url, cors, originOk) {
     headers.set('X-Chat-Ip', ip);
     headers.set('X-Chat-Admin', admin ? '1' : '0');
     headers.set('X-Chat-Images', admin || gate.images ? '1' : '0');
-    if (!isSrv) return userStub(env, pid).fetch(new Request(url.toString(), { headers }));
+    if (kind === 'play') headers.set('X-Chat-Play', url.searchParams.get('game'));
+    if (kind !== 'srv') return userStub(env, pid).fetch(new Request(url.toString(), { headers }));
 
     const prof = await userStub(env, pid).profile();
     if (!prof) return refuse('noprofile');
@@ -265,21 +314,21 @@ export async function handleChat(req, env, url, cors, originOk) {
     if (!pid) return json({ error: 'bad' }, 400);
     const gate = await hub.gate(ip, pid, null, false);
     if (!gate.ok) return json({ error: gate.reason }, 403);
-    return json(await userStub(env, pid).setProfile(pid, body.name, body.color, body.avatar));
+    return json(await userStub(env, pid).setProfile(pid, body));
   }
 
   if (url.pathname === '/chat/create') {
     const pid = await pidOf(body.uid);
     if (!pid) return json({ error: 'bad' }, 400);
-    const n = cleanServerName(body.name);
+    const n = cleanShort(body.name, 2, 30, 'Server names');
     if (n.error) return json({ error: 'name', detail: n.error });
     const icon = EMOJI.has(body.icon) ? body.icon : '🎮';
     const user = userStub(env, pid);
     const prof = await user.profile();
     if (!prof) return json({ error: 'noprofile' });
-    if (!(await user.canJoin())) return json({ error: 'toomany' });
-    const r = await hub.create(ip, pid, n.name, icon, prof);
-    if (r.code) await user.addServer(r.code, n.name, icon);
+    if (!(await user.canJoin('server'))) return json({ error: 'toomany' });
+    const r = await hub.create(ip, pid, n.text, icon, prof);
+    if (r.code) await user.addServer(r.code, n.text, icon, 'server');
     return json(r);
   }
 
@@ -309,6 +358,7 @@ export class ChatHub extends Base {
       CREATE TABLE IF NOT EXISTS reports2 (rid INTEGER PRIMARY KEY AUTOINCREMENT, srv TEXT NOT NULL, msg INTEGER, ch TEXT, kind TEXT NOT NULL, body TEXT NOT NULL, name TEXT, pid TEXT, n INTEGER NOT NULL, ts INTEGER NOT NULL);
       CREATE UNIQUE INDEX IF NOT EXISTS reports2_msg ON reports2 (srv, msg) WHERE msg IS NOT NULL;
     `);
+    this.addColumn('servers', 'kind', "TEXT NOT NULL DEFAULT 'server'");
   }
 
   fetch(req) { return refuseIn(this.ctx, req.headers.get('X-Chat-Refuse') || 'bad'); }
@@ -345,6 +395,14 @@ export class ChatHub extends Base {
     for (const id of ids) this.sql.exec('DELETE FROM reports2 WHERE srv = ? AND msg = ?', srv, id);
   }
 
+  newCode() {
+    let code;
+    do {
+      code = Array.from(crypto.getRandomValues(new Uint8Array(6)), b => CODE_CHARS[b % CODE_CHARS.length]).join('');
+    } while (this.exists(code));
+    return code;
+  }
+
   async create(ip, pid, name, icon, prof) {
     if (!this.enabled()) return { error: 'closed' };
     if (this.banned(ip, pid)) return { error: 'banned' };
@@ -353,17 +411,22 @@ export class ChatHub extends Base {
     const last = this.rows('SELECT MAX(ts) AS t FROM creates WHERE pid = ?', pid)[0].t;
     if (last && now - last < CREATE_GAP_MS) return { error: 'wait', wait: Math.ceil((CREATE_GAP_MS - (now - last)) / 1000) };
     if (this.rows('SELECT COUNT(*) AS n FROM creates WHERE ip = ?', ip)[0].n >= NET_CREATES_PER_HOUR) return { error: 'busy' };
-    if (this.rows('SELECT COUNT(*) AS n FROM servers WHERE owner = ?', pid)[0].n >= MAX_OWNED) return { error: 'owned' };
-    if (this.rows('SELECT COUNT(*) AS n FROM servers')[0].n >= MAX_SERVERS) return { error: 'full' };
-
-    let code;
-    do {
-      code = Array.from(crypto.getRandomValues(new Uint8Array(6)), b => CODE_CHARS[b % CODE_CHARS.length]).join('');
-    } while (this.exists(code));
-
+    if (this.rows("SELECT COUNT(*) AS n FROM servers WHERE owner = ? AND kind = 'server'", pid)[0].n >= MAX_OWNED) return { error: 'owned' };
+    if (this.rows("SELECT COUNT(*) AS n FROM servers WHERE kind = 'server'")[0].n >= MAX_SERVERS) return { error: 'full' };
+    const code = this.newCode();
     await srvStub(this.env, code).setup(code, name, icon, prof);
-    this.sql.exec('INSERT INTO servers (code, name, owner, created, active) VALUES (?, ?, ?, ?, ?)', code, name, pid, now, now);
+    this.sql.exec("INSERT INTO servers (code, name, owner, created, active, kind) VALUES (?, ?, ?, ?, ?, 'server')", code, name, pid, now, now);
     this.sql.exec('INSERT INTO creates VALUES (?, ?, ?)', ip, pid, now);
+    return { code };
+  }
+
+  async createGroup(owner, others, name) {
+    if (!this.enabled()) return { error: 'closed' };
+    if (this.rows("SELECT COUNT(*) AS n FROM servers WHERE kind = 'group'")[0].n >= MAX_GROUPS_SITE) return { error: 'full' };
+    const now = Date.now();
+    const code = this.newCode();
+    this.sql.exec("INSERT INTO servers (code, name, owner, created, active, members, kind) VALUES (?, ?, ?, ?, ?, ?, 'group')", code, name, owner.pid, now, now, others.length + 1);
+    await srvStub(this.env, code).setupGroup(code, name, owner, others);
     return { code };
   }
 
@@ -409,7 +472,8 @@ export class ChatHub extends Base {
       enabled: this.enabled(),
       images: this.imagesOn(),
       reports: this.rows('SELECT rid, srv, msg, ch, kind, body, name, pid, n, ts FROM reports2 ORDER BY ts DESC LIMIT 100'),
-      servers: this.rows('SELECT code, name, created, active, members, online FROM servers ORDER BY online DESC, active DESC'),
+      servers: this.rows("SELECT code, name, created, active, members, online, kind FROM servers WHERE kind = 'server' ORDER BY online DESC, active DESC"),
+      groups: this.rows("SELECT COUNT(*) AS n FROM servers WHERE kind = 'group'")[0].n,
       bans: this.rows('SELECT target, kind, name, created FROM bans ORDER BY created DESC LIMIT 300')
     };
   }
@@ -444,7 +508,7 @@ export class ChatHub extends Base {
   }
 }
 
-// ---------- ChatServer: one object per server ----------
+// ---------- ChatServer: one object per server or group DM ----------
 
 export class ChatServer extends Base {
   constructor(ctx, env) {
@@ -452,33 +516,123 @@ export class ChatServer extends Base {
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
       CREATE TABLE IF NOT EXISTS channels (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, pos INTEGER NOT NULL, readonly INTEGER NOT NULL DEFAULT 0, slow INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS cats (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, pos INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS chan_roles (ch INTEGER NOT NULL, role INTEGER NOT NULL, PRIMARY KEY (ch, role));
       CREATE TABLE IF NOT EXISTS msgs (id INTEGER PRIMARY KEY AUTOINCREMENT, ch INTEGER NOT NULL, pid TEXT NOT NULL, ip TEXT, name TEXT NOT NULL, color TEXT NOT NULL, avatar TEXT, role TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, reply INTEGER, edited INTEGER, ts INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS msgs_ch ON msgs (ch, id);
       CREATE TABLE IF NOT EXISTS reacts (msg INTEGER NOT NULL, e TEXT NOT NULL, pid TEXT NOT NULL, PRIMARY KEY (msg, e, pid));
+      CREATE TABLE IF NOT EXISTS votes (msg INTEGER NOT NULL, pid TEXT NOT NULL, opt INTEGER NOT NULL, PRIMARY KEY (msg, pid));
+      CREATE TABLE IF NOT EXISTS pins (msg INTEGER PRIMARY KEY, ch INTEGER NOT NULL, by TEXT, ts INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS members (pid TEXT PRIMARY KEY, name TEXT NOT NULL, color TEXT NOT NULL, avatar TEXT, role TEXT NOT NULL, joined INTEGER NOT NULL, ip TEXT);
+      CREATE TABLE IF NOT EXISTS presence (pid TEXT PRIMARY KEY, status TEXT, bio TEXT, game TEXT);
+      CREATE TABLE IF NOT EXISTS roles (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, color TEXT NOT NULL, perms INTEGER NOT NULL, pos INTEGER NOT NULL, hoist INTEGER NOT NULL DEFAULT 1);
+      CREATE TABLE IF NOT EXISTS member_roles (pid TEXT NOT NULL, role INTEGER NOT NULL, PRIMARY KEY (pid, role));
+      CREATE TABLE IF NOT EXISTS scores (pid TEXT NOT NULL, game TEXT NOT NULL, score INTEGER NOT NULL, PRIMARY KEY (pid, game));
+      CREATE TABLE IF NOT EXISTS trivia_scores (pid TEXT PRIMARY KEY, pts INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS reads (pid TEXT NOT NULL, ch INTEGER NOT NULL, id INTEGER NOT NULL, PRIMARY KEY (pid, ch));
       CREATE TABLE IF NOT EXISTS blocks (pid TEXT NOT NULL, kind TEXT NOT NULL, until INTEGER NOT NULL, name TEXT, PRIMARY KEY (pid, kind));
       CREATE TABLE IF NOT EXISTS imgs (id TEXT PRIMARY KEY, mime TEXT NOT NULL, data BLOB NOT NULL, pid TEXT NOT NULL, ts INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS reports (msg INTEGER NOT NULL, reporter TEXT NOT NULL, PRIMARY KEY (msg, reporter));
     `);
+    this.addColumn('channels', 'cat', 'INTEGER');
+    this.addColumn('channels', 'private', 'INTEGER NOT NULL DEFAULT 0');
+    // Servers made before custom roles had a fixed "mod" role; turn it into a real role.
+    if (this.rows("SELECT 1 FROM members WHERE role = 'mod' LIMIT 1").length) {
+      let r = this.rows("SELECT id FROM roles WHERE name = 'Mod'")[0];
+      if (!r) r = this.rows("INSERT INTO roles (name, color, perms, pos, hoist) VALUES ('Mod', '#6fd3ff', ?, 100, 1) RETURNING id", MOD_PERMS)[0];
+      this.sql.exec("INSERT OR IGNORE INTO member_roles SELECT pid, ? FROM members WHERE role = 'mod'", r.id);
+      this.sql.exec("UPDATE members SET role = '' WHERE role = 'mod'");
+    }
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
   }
 
   code() { return this.get('code'); }
-  info() { return { code: this.code(), name: this.get('name'), icon: this.get('icon'), owner: this.get('owner'), locked: this.get('locked') === '1' }; }
+  isGroup() { return this.get('kind') === 'group'; }
+  info() { return { code: this.code(), name: this.get('name'), icon: this.get('icon'), owner: this.get('owner'), locked: this.get('locked') === '1', kind: this.get('kind') || 'server' }; }
+
+  // ---- permissions ----
+
+  rolesOf(pid) { return this.rows('SELECT role FROM member_roles WHERE pid = ?', pid).map(r => r.role); }
+  permsOf(pid) {
+    let p = 0;
+    for (const r of this.rows('SELECT r.perms FROM roles r JOIN member_roles m ON m.role = r.id WHERE m.pid = ?', pid)) p |= r.perms;
+    return p;
+  }
+  can(a, perm) {
+    if (a.role === 'owner' || a.role === 'admin') return true;
+    return !!a.member && (this.permsOf(a.pid) & perm) !== 0;
+  }
+  staff(a) { return a.role === 'owner' || a.role === 'admin' || (!!a.member && this.permsOf(a.pid) !== 0); }
+  // How high someone sits: site mods, then the owner, then by their highest role.
+  level(pid, role) {
+    if (role === 'admin') return 1e7;
+    if (role === 'owner') return 1e6;
+    if (role === 'bot') return 0;
+    const r = this.rows('SELECT MAX(r.pos) AS p FROM roles r JOIN member_roles m ON m.role = r.id WHERE m.pid = ?', pid)[0];
+    return r && r.p != null ? r.p + 1000 : 0;
+  }
+  levelOf(pid) {
+    const m = this.member(pid);
+    const live = this.sockets().map(s => s.deserializeAttachment()).find(x => x.pid === pid);
+    return this.level(pid, live && live.role === 'admin' ? 'admin' : m ? m.role : '');
+  }
+
+  // ---- channels ----
 
   channel(id) { return Number.isInteger(id) ? this.rows('SELECT * FROM channels WHERE id = ?', id)[0] : null; }
-  channels() {
-    return this.rows(`SELECT c.id, c.name, c.readonly, c.slow, (SELECT MAX(id) FROM msgs WHERE ch = c.id) AS last FROM channels c ORDER BY c.pos, c.id`)
-      .map(c => ({ ...c, readonly: !!c.readonly, last: c.last || 0 }));
+  chanRoles() {
+    const map = new Map();
+    for (const r of this.rows('SELECT ch, role FROM chan_roles')) {
+      if (!map.has(r.ch)) map.set(r.ch, []);
+      map.get(r.ch).push(r.role);
+    }
+    return map;
   }
-  sendChannels() { this.broadcast({ t: 'channels', channels: this.channels() }); }
+  canSee(a, ch, myRoles, chRoles) {
+    if (!ch) return false;
+    if (!ch.private) return true;
+    if (a.role === 'owner' || a.role === 'admin') return true;
+    if (!a.member) return false;
+    if (this.can(a, P.CHANNELS)) return true;
+    const mine = myRoles || this.rolesOf(a.pid);
+    const allowed = chRoles ? chRoles.get(ch.id) || [] : this.rows('SELECT role FROM chan_roles WHERE ch = ?', ch.id).map(r => r.role);
+    return allowed.some(r => mine.includes(r));
+  }
+  allChannels() {
+    return this.rows(`SELECT c.id, c.name, c.readonly, c.slow, c.cat, c.private, c.pos, (SELECT MAX(id) FROM msgs WHERE ch = c.id) AS last FROM channels c ORDER BY c.pos, c.id`);
+  }
+  channels(a) {
+    const roles = this.rolesOf(a.pid), chRoles = this.chanRoles();
+    return this.allChannels().filter(c => this.canSee(a, c, roles, chRoles))
+      .map(c => ({ id: c.id, name: c.name, readonly: !!c.readonly, slow: c.slow, cat: c.cat, private: !!c.private, roles: chRoles.get(c.id) || [], last: c.last || 0 }));
+  }
+  cats() { return this.rows('SELECT id, name, pos FROM cats ORDER BY pos, id'); }
+  // Everyone gets their own list, because private channels differ from person to person.
+  sendChannels() {
+    const cats = this.cats();
+    for (const ws of this.sockets()) this.send(ws, { t: 'channels', channels: this.channels(ws.deserializeAttachment()), cats });
+  }
+  // Sends something about one channel only to the people who can see it.
+  broadcastCh(chId, msg, except) {
+    const ch = this.channel(chId);
+    if (!ch) return;
+    const s = JSON.stringify(msg);
+    const chRoles = ch.private ? this.chanRoles() : null;
+    for (const ws of this.sockets(except)) {
+      if (ch.private && !this.canSee(ws.deserializeAttachment(), ch, null, chRoles)) continue;
+      try { ws.send(s); } catch (e) {}
+    }
+  }
+
+  // ---- members ----
 
   member(pid) { return this.rows('SELECT * FROM members WHERE pid = ?', pid)[0]; }
   memberCount() { return this.rows('SELECT COUNT(*) AS n FROM members')[0].n; }
   onlinePids() { return new Set(this.sockets().map(ws => ws.deserializeAttachment().pid)); }
-  pubMember(m, online) { return { pid: m.pid, name: m.name, color: m.color, avatar: m.avatar, role: m.role, online }; }
-
+  pubMember(m, online) {
+    const pr = this.rows('SELECT status, bio, game FROM presence WHERE pid = ?', m.pid)[0] || {};
+    return { pid: m.pid, name: m.name, color: m.color, avatar: m.avatar, role: m.role, roles: this.rolesOf(m.pid), status: pr.status || 'online', bio: pr.bio || '', game: pr.game || null, online };
+  }
   members() {
     const on = this.onlinePids();
     const list = this.rows('SELECT * FROM members').map(m => this.pubMember(m, on.has(m.pid)));
@@ -486,9 +640,21 @@ export class ChatServer extends Base {
     const seen = new Set(list.map(m => m.pid));
     for (const ws of this.sockets()) {
       const a = ws.deserializeAttachment();
-      if (!seen.has(a.pid)) { seen.add(a.pid); list.push(this.pubMember(a, true)); }
+      if (!seen.has(a.pid)) { seen.add(a.pid); list.push({ ...this.pubMember(a, true), role: a.role }); }
     }
     return list;
+  }
+  sendMember(pid) {
+    const m = this.member(pid);
+    if (m) this.broadcast({ t: 'member', u: this.pubMember(m, this.onlinePids().has(pid)) });
+  }
+  rolesList() { return this.rows('SELECT id, name, color, perms, pos, hoist FROM roles ORDER BY pos DESC').map(r => ({ ...r, hoist: !!r.hoist })); }
+
+  // Profile details from someone's ChatUser: status, bio, game and scores.
+  savePresence(pid, prof) {
+    this.sql.exec('INSERT OR REPLACE INTO presence VALUES (?, ?, ?, ?)', pid, prof.status || 'online', prof.bio || '', prof.game || null);
+    const sc = cleanScores(prof.scores);
+    for (const [g, n] of Object.entries(sc)) this.sql.exec('INSERT OR REPLACE INTO scores VALUES (?, ?, ?)', pid, g, n);
   }
 
   blockedUntil(pid, kind) {
@@ -506,17 +672,36 @@ export class ChatServer extends Base {
     this.ctx.waitUntil(hubStub(this.env).touch(this.code(), this.get('name'), this.memberCount(), this.onlinePids().size).catch(() => {}));
   }
 
-  // Adds what the page needs to show a batch of messages: reactions and the message replied to.
+  // One alarm does two jobs: ending a trivia question, and deleting servers nobody uses.
+  schedule() {
+    const times = [];
+    const tend = +(this.get('tend') || 0);
+    if (tend) times.push(tend);
+    if (!this.sockets().length && this.code()) times.push(+(this.get('active') || Date.now()) + IDLE_MS);
+    if (times.length) this.ctx.storage.setAlarm(Math.max(Date.now() + 1000, Math.min(...times)));
+    else this.ctx.storage.deleteAlarm();
+  }
+
+  // ---- messages ----
+
+  // Adds what the page needs to show a batch of messages: reactions, votes, pins and the
+  // message replied to.
   decorate(list) {
     if (!list.length) return list;
     const ids = list.map(m => m.id);
     const q = ids.map(() => '?').join(',');
-    const reacts = new Map();
+    const reacts = new Map(), votes = new Map();
     for (const r of this.rows(`SELECT msg, e, pid FROM reacts WHERE msg IN (${q})`, ...ids)) {
       const byE = reacts.get(r.msg) || {};
       (byE[r.e] = byE[r.e] || []).push(r.pid);
       reacts.set(r.msg, byE);
     }
+    for (const r of this.rows(`SELECT msg, pid, opt FROM votes WHERE msg IN (${q})`, ...ids)) {
+      const byO = votes.get(r.msg) || {};
+      (byO[r.opt] = byO[r.opt] || []).push(r.pid);
+      votes.set(r.msg, byO);
+    }
+    const pinned = new Set(this.rows(`SELECT msg FROM pins WHERE msg IN (${q})`, ...ids).map(r => r.msg));
     const replyIds = [...new Set(list.filter(m => m.reply).map(m => m.reply))];
     const replies = new Map();
     if (replyIds.length) {
@@ -527,16 +712,26 @@ export class ChatServer extends Base {
     return list.map(m => {
       const out = { id: m.id, ch: m.ch, pid: m.pid, name: m.name, color: m.color, avatar: m.avatar, role: m.role, kind: m.kind, body: m.body, edited: m.edited, ts: m.ts };
       if (reacts.has(m.id)) out.r = reacts.get(m.id);
+      if (m.kind === 'poll') out.v = votes.get(m.id) || {};
+      if (pinned.has(m.id)) out.pinned = true;
       if (m.reply) { out.reply = m.reply; out.rp = replies.get(m.reply) || { gone: true }; }
       return out;
     });
   }
 
-  history(ch, before) {
-    const b = Number.isInteger(before) && before > 0 ? before : Number.MAX_SAFE_INTEGER;
+  history(ch, o) {
+    if (Number.isInteger(o.around) && o.around > 0) {
+      const older = this.rows('SELECT * FROM msgs WHERE ch = ? AND id <= ? ORDER BY id DESC LIMIT 26', ch, o.around);
+      const newer = this.rows('SELECT * FROM msgs WHERE ch = ? AND id > ? ORDER BY id ASC LIMIT 26', ch, o.around);
+      return { msgs: this.decorate([...older.slice(0, 25).reverse(), ...newer.slice(0, 25)]), more: older.length > 25, newer: newer.length > 25 };
+    }
+    if (Number.isInteger(o.after) && o.after > 0) {
+      const list = this.rows('SELECT * FROM msgs WHERE ch = ? AND id > ? ORDER BY id ASC LIMIT ?', ch, o.after, PAGE + 1);
+      return { msgs: this.decorate(list.slice(0, PAGE)), more: false, newer: list.length > PAGE };
+    }
+    const b = Number.isInteger(o.before) && o.before > 0 ? o.before : Number.MAX_SAFE_INTEGER;
     const list = this.rows('SELECT * FROM msgs WHERE ch = ? AND id < ? ORDER BY id DESC LIMIT ?', ch, b, PAGE + 1);
-    const more = list.length > PAGE;
-    return { msgs: this.decorate(list.slice(0, PAGE).reverse()), more };
+    return { msgs: this.decorate(list.slice(0, PAGE).reverse()), more: list.length > PAGE, newer: false };
   }
 
   reactions(id) {
@@ -544,17 +739,53 @@ export class ChatServer extends Base {
     for (const x of this.rows('SELECT e, pid FROM reacts WHERE msg = ?', id)) (r[x.e] = r[x.e] || []).push(x.pid);
     return r;
   }
+  pollVotes(id) {
+    const v = {};
+    for (const x of this.rows('SELECT pid, opt FROM votes WHERE msg = ?', id)) (v[x.opt] = v[x.opt] || []).push(x.pid);
+    return v;
+  }
 
-  // ---- RPC from the hub and the Worker ----
+  // ---- RPC from the hub, the Worker and ChatUser objects ----
 
   setup(code, name, icon, prof) {
     this.wipe();
     const now = Date.now();
     this.set('code', code); this.set('name', name); this.set('icon', icon); this.set('owner', prof.pid);
-    this.set('created', now); this.set('active', now);
+    this.set('kind', 'server'); this.set('created', now); this.set('active', now);
     this.sql.exec("INSERT INTO channels (name, pos) VALUES ('general', 0)");
     this.sql.exec('INSERT INTO members VALUES (?, ?, ?, ?, ?, ?, NULL)', prof.pid, prof.name, prof.color, prof.avatar, 'owner', now);
-    this.ctx.storage.setAlarm(now + IDLE_MS);
+    this.savePresence(prof.pid, prof);
+    this.schedule();
+  }
+
+  async setupGroup(code, name, owner, others) {
+    this.wipe();
+    const now = Date.now();
+    const everyone = [owner, ...others];
+    this.set('code', code); this.set('name', name); this.set('icon', '👥'); this.set('owner', owner.pid);
+    this.set('kind', 'group'); this.set('created', now); this.set('active', now);
+    this.sql.exec("INSERT INTO channels (name, pos) VALUES ('chat', 0)");
+    for (const p of everyone) {
+      this.sql.exec('INSERT OR IGNORE INTO members VALUES (?, ?, ?, ?, ?, ?, NULL)', p.pid, p.name, p.color, p.avatar, p.pid === owner.pid ? 'owner' : '', now);
+      this.savePresence(p.pid, p);
+    }
+    const results = await Promise.allSettled(everyone.map(p => userStub(this.env, p.pid).addServer(code, name, '👥', 'group')));
+    results.forEach((r, i) => {
+      if (r.status !== 'fulfilled' || !r.value) this.sql.exec('DELETE FROM members WHERE pid = ?', everyone[i].pid);
+    });
+    this.schedule();
+  }
+
+  // A member changed their profile or status, or started or stopped playing a game.
+  setInfo(prof) {
+    if (!prof || !this.member(prof.pid)) return;
+    this.sql.exec('UPDATE members SET name = ?, color = ?, avatar = ? WHERE pid = ?', prof.name, prof.color, prof.avatar, prof.pid);
+    this.savePresence(prof.pid, prof);
+    for (const ws of this.sockets()) {
+      const a = ws.deserializeAttachment();
+      if (a.pid === prof.pid) { a.name = prof.name; a.color = prof.color; a.avatar = prof.avatar; ws.serializeAttachment(a); }
+    }
+    this.sendMember(prof.pid);
   }
 
   kickBanned(ip, pid) {
@@ -569,7 +800,7 @@ export class ChatServer extends Base {
   shutdown() { for (const ws of this.sockets()) this.shut(ws, 'closed'); }
 
   adminClear() {
-    this.sql.exec('DELETE FROM msgs; DELETE FROM imgs; DELETE FROM reports; DELETE FROM reacts; DELETE FROM reads;');
+    this.sql.exec('DELETE FROM msgs; DELETE FROM imgs; DELETE FROM reports; DELETE FROM reacts; DELETE FROM votes; DELETE FROM pins; DELETE FROM reads;');
     this.broadcast({ t: 'clear' });
     this.sendChannels();
   }
@@ -587,18 +818,20 @@ export class ChatServer extends Base {
   // ---- internals ----
 
   wipe() {
-    this.sql.exec('DELETE FROM meta; DELETE FROM channels; DELETE FROM msgs; DELETE FROM reacts; DELETE FROM members; DELETE FROM reads; DELETE FROM blocks; DELETE FROM imgs; DELETE FROM reports;');
+    this.sql.exec(`DELETE FROM meta; DELETE FROM channels; DELETE FROM cats; DELETE FROM chan_roles; DELETE FROM msgs; DELETE FROM reacts;
+      DELETE FROM votes; DELETE FROM pins; DELETE FROM members; DELETE FROM presence; DELETE FROM roles; DELETE FROM member_roles;
+      DELETE FROM scores; DELETE FROM trivia_scores; DELETE FROM reads; DELETE FROM blocks; DELETE FROM imgs; DELETE FROM reports;`);
     this.ctx.storage.deleteAlarm();
   }
 
   removeMember(pid) {
     this.sql.exec('DELETE FROM members WHERE pid = ?', pid);
-    this.sql.exec('DELETE FROM reads WHERE pid = ?', pid);
+    for (const t of ['reads', 'member_roles', 'presence', 'scores', 'trivia_scores']) this.sql.exec(`DELETE FROM ${t} WHERE pid = ?`, pid);
     this.broadcast({ t: 'gone', pid });
     this.ctx.waitUntil(userStub(this.env, pid).removeServer(this.code(), 'removed').catch(() => {}));
   }
 
-  // Deletes messages along with their images, reactions and reports, and tells everyone.
+  // Deletes messages along with their images, reactions, votes, pins and reports, and tells everyone.
   deleteMsgs(ids) {
     ids = ids.filter(id => Number.isInteger(id));
     if (!ids.length) return;
@@ -608,41 +841,43 @@ export class ChatServer extends Base {
       if (!m) continue;
       if (m.kind === 'image') this.sql.exec('DELETE FROM imgs WHERE id = ?', m.body);
       if (this.rows('SELECT 1 FROM reports WHERE msg = ? LIMIT 1', id).length) reported = true;
-      this.sql.exec('DELETE FROM reports WHERE msg = ?', id);
-      this.sql.exec('DELETE FROM reacts WHERE msg = ?', id);
+      for (const t of ['reports', 'reacts', 'votes']) this.sql.exec(`DELETE FROM ${t} WHERE msg = ?`, id);
+      this.sql.exec('DELETE FROM pins WHERE msg = ?', id);
       this.sql.exec('DELETE FROM msgs WHERE id = ?', id);
     }
     this.broadcast({ t: 'del', ids });
     if (reported) this.ctx.waitUntil(hubStub(this.env).unreport(this.code(), ids).catch(() => {}));
   }
 
-  // Stores a message, keeps only the newest ones, and sends it to everyone.
+  // Stores a message, keeps only the newest ones (but never pinned ones), and sends it out.
   post(a, ch, kind, body, reply, now) {
+    const role = a.role === 'owner' || a.role === 'admin' || a.role === 'bot' ? a.role : '';
     const row = this.rows(
       'INSERT INTO msgs (ch, pid, ip, name, color, avatar, role, kind, body, reply, edited, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?) RETURNING *',
-      ch, a.pid, a.ip || null, a.name, a.color, a.avatar || null, a.role, kind, body, reply || null, now
+      ch, a.pid, a.ip || null, a.name, a.color, a.avatar || null, role, kind, body, reply || null, now
     )[0];
-    this.broadcast({ t: 'msg', m: this.decorate([row])[0] });
+    this.broadcastCh(ch, { t: 'msg', m: this.decorate([row])[0] });
     this.set('active', now);
-    const old = this.rows('SELECT id FROM msgs WHERE ch = ? ORDER BY id DESC LIMIT -1 OFFSET ?', ch, KEEP).map(r => r.id);
+    const old = this.rows('SELECT id FROM msgs WHERE ch = ? AND id NOT IN (SELECT msg FROM pins) ORDER BY id DESC LIMIT -1 OFFSET ?', ch, KEEP).map(r => r.id);
     const extraImgs = this.rows("SELECT id FROM msgs WHERE kind = 'image' ORDER BY id DESC LIMIT -1 OFFSET ?", IMG_KEEP).map(r => r.id);
     if (old.length || extraImgs.length) this.deleteMsgs([...new Set([...old, ...extraImgs])]);
     return row;
   }
 
-  sys(ch, text) { this.broadcast({ t: 'sys', ch, text, ts: Date.now() }); }
+  bot(ch, kind, data) { return this.post(BOT, ch, kind, JSON.stringify(data), null, Date.now()); }
+  sys(ch, text) { this.broadcastCh(ch, { t: 'sys', ch, text, ts: Date.now() }); }
 
   async upload(req) {
     const url = new URL(req.url);
     const pid = req.headers.get('X-Chat-Pid');
     const json = (body, status = 200) => Response.json(body, { status });
+    if (this.isGroup()) return json({ error: 'off' }, 403);
     const ws = this.sockets().find(s => s.deserializeAttachment().pid === pid);
     if (!ws) return json({ error: 'offline' }, 403);
     const a = ws.deserializeAttachment();
     const ch = this.channel(+url.searchParams.get('ch'));
-    if (!ch) return json({ error: 'nochan' }, 404);
-    const mod = RANK[a.role] >= RANK.mod;
-    if (ch.readonly && !mod) return json({ error: 'readonly' }, 403);
+    if (!ch || !this.canSee(a, ch)) return json({ error: 'nochan' }, 404);
+    if (ch.readonly && !this.staff(a)) return json({ error: 'readonly' }, 403);
     const now = Date.now();
     const muted = this.blockedUntil(pid, 'mute');
     if (muted) return json({ error: 'muted', until: muted }, 403);
@@ -704,10 +939,10 @@ export class ChatServer extends Base {
       const kicked = this.blockedUntil(pid, 'kick');
       if (kicked) return refuseIn(this.ctx, 'kicked', { until: kicked });
       if (!member) {
-        if (url.searchParams.get('join') !== '1') return refuseIn(this.ctx, 'notmember');
+        if (url.searchParams.get('join') !== '1' || this.isGroup()) return refuseIn(this.ctx, 'notmember');
         if (this.get('locked') === '1') return refuseIn(this.ctx, 'locked');
         if (this.memberCount() >= MAX_MEMBERS) return refuseIn(this.ctx, 'full');
-        const ok = await userStub(this.env, pid).addServer(code, this.get('name'), this.get('icon'));
+        const ok = await userStub(this.env, pid).addServer(code, this.get('name'), this.get('icon'), 'server');
         if (!ok) return refuseIn(this.ctx, 'toomany');
         this.sql.exec('INSERT OR IGNORE INTO members VALUES (?, ?, ?, ?, ?, ?, ?)', pid, prof.name, prof.color, prof.avatar, '', Date.now(), ip);
         member = this.member(pid);
@@ -716,6 +951,7 @@ export class ChatServer extends Base {
     }
     if (member) {
       this.sql.exec('UPDATE members SET name = ?, color = ?, avatar = ?, ip = ? WHERE pid = ?', prof.name, prof.color, prof.avatar, ip, pid);
+      this.savePresence(pid, prof);
       member = this.member(pid);
     }
 
@@ -728,7 +964,8 @@ export class ChatServer extends Base {
     this.ctx.acceptWebSocket(server);
     const role = admin ? 'admin' : member.role;
     const me = { pid, name: prof.name, color: prof.color, avatar: prof.avatar, role };
-    server.serializeAttachment({ ...me, ip, member: !!member, last: 0 });
+    const a = { ...me, ip, member: !!member, last: 0 };
+    server.serializeAttachment(a);
 
     const reads = {};
     for (const r of this.rows('SELECT ch, id FROM reads WHERE pid = ?', pid)) reads[r.ch] = r.id;
@@ -736,24 +973,26 @@ export class ChatServer extends Base {
       t: 'hello',
       srv: this.info(),
       me,
-      channels: this.channels(),
+      channels: this.channels(a),
+      cats: this.cats(),
+      roles: this.rolesList(),
       members: this.members(),
       reads,
-      images: req.headers.get('X-Chat-Images') !== '0',
-      muted: this.blockedUntil(pid, 'mute')
+      images: !this.isGroup() && req.headers.get('X-Chat-Images') !== '0',
+      muted: this.blockedUntil(pid, 'mute'),
+      trivia: this.get('tend') ? +this.get('tch') : null
     });
 
     if (joined) {
       this.broadcast({ t: 'member', u: this.pubMember(member, true) }, server);
-      const first = this.channels()[0];
+      const first = this.channels(a)[0];
       if (first) this.post({ ...me, role: '' }, first.id, 'join', '', null, Date.now());
-    } else if (!wasOnline) {
-      if (member) this.broadcast({ t: 'presence', pid, online: true }, server);
-      else this.broadcast({ t: 'member', u: this.pubMember(me, true) }, server);
     } else if (member) {
       this.broadcast({ t: 'member', u: this.pubMember(member, true) }, server);
+    } else if (!wasOnline) {
+      this.broadcast({ t: 'member', u: { ...this.pubMember(me, true), role: me.role } }, server);
     }
-    this.ctx.storage.deleteAlarm();
+    this.schedule();
     this.touchHub();
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -762,15 +1001,21 @@ export class ChatServer extends Base {
     const p = this.parse(ws, raw);
     if (!p) return;
     const { m, a } = p;
-    const rank = RANK[a.role] || 1;
-    const mod = rank >= RANK.mod;
-    const owner = rank >= RANK.owner;
     const notice = (key, extra) => this.send(ws, { t: 'notice', key, ...extra });
+    const owner = a.role === 'owner' || a.role === 'admin';
+    const group = this.isGroup();
+    const ch = Number.isInteger(+m.ch) ? this.channel(+m.ch) : null;
+    const seeCh = !!ch && this.canSee(a, ch);
 
     switch (m.t) {
       case 'say':
       case 'sticker':
-        return this.say(ws, a, m, mod);
+      case 'invite':
+        return this.say(ws, a, m);
+
+      case 'poll':
+        if (!seeCh) return;
+        return this.makePoll(ws, a, ch, m.q, m.opts);
 
       case 'edit': {
         const row = this.rows('SELECT * FROM msgs WHERE id = ?', +m.id)[0];
@@ -783,224 +1028,513 @@ export class ChatServer extends Base {
         if (b.body === row.body) return;
         const edited = Date.now();
         this.sql.exec('UPDATE msgs SET body = ?, edited = ? WHERE id = ?', b.body, edited, row.id);
-        return this.broadcast({ t: 'edit', id: row.id, body: b.body, edited });
+        return this.broadcastCh(row.ch, { t: 'edit', id: row.id, body: b.body, edited });
       }
 
       case 'del': {
         const row = this.rows('SELECT pid, role FROM msgs WHERE id = ?', +m.id)[0];
         if (!row) return;
-        if (row.pid !== a.pid && !(mod && rank > (RANK[row.role] || 1))) return;
+        const theirLevel = row.role === 'bot' ? 0 : this.member(row.pid) ? this.levelOf(row.pid) : this.level(row.pid, row.role);
+        if (row.pid !== a.pid && !(this.can(a, P.MESSAGES) && this.levelOf(a.pid) > theirLevel)) return;
         return this.deleteMsgs([+m.id]);
       }
 
       case 'react': {
         const id = +m.id;
-        if (!REACTS.has(m.e) || !a.member && a.role !== 'admin') return;
-        if (!this.rows('SELECT 1 FROM msgs WHERE id = ?', id).length) return;
+        if (!REACTS.has(m.e) || (!a.member && a.role !== 'admin')) return;
+        const row = this.rows('SELECT ch FROM msgs WHERE id = ?', id)[0];
+        if (!row || !this.canSee(a, this.channel(row.ch))) return;
         const had = this.rows('SELECT 1 FROM reacts WHERE msg = ? AND e = ? AND pid = ?', id, m.e, a.pid).length;
         if (had) this.sql.exec('DELETE FROM reacts WHERE msg = ? AND e = ? AND pid = ?', id, m.e, a.pid);
-        else {
-          if (this.rows('SELECT COUNT(DISTINCT e) AS n FROM reacts WHERE msg = ?', id)[0].n >= REACTS.size) return;
-          this.sql.exec('INSERT INTO reacts VALUES (?, ?, ?)', id, m.e, a.pid);
-        }
-        return this.broadcast({ t: 'reacts', id, r: this.reactions(id) });
+        else this.sql.exec('INSERT INTO reacts VALUES (?, ?, ?)', id, m.e, a.pid);
+        return this.broadcastCh(row.ch, { t: 'reacts', id, r: this.reactions(id) });
+      }
+
+      case 'vote': {
+        const id = +m.id, opt = +m.opt;
+        if (!a.member && a.role !== 'admin') return;
+        const row = this.rows("SELECT ch, body FROM msgs WHERE id = ? AND kind = 'poll'", id)[0];
+        if (!row || !this.canSee(a, this.channel(row.ch))) return;
+        let poll;
+        try { poll = JSON.parse(row.body); } catch (e) { return; }
+        if (!Number.isInteger(opt) || opt < 0 || opt >= poll.o.length) return;
+        const had = this.rows('SELECT opt FROM votes WHERE msg = ? AND pid = ?', id, a.pid)[0];
+        if (had && had.opt === opt) this.sql.exec('DELETE FROM votes WHERE msg = ? AND pid = ?', id, a.pid);
+        else this.sql.exec('INSERT OR REPLACE INTO votes VALUES (?, ?, ?)', id, a.pid, opt);
+        return this.broadcastCh(row.ch, { t: 'votes', id, v: this.pollVotes(id) });
       }
 
       case 'hist': {
-        const ch = this.channel(+m.ch);
-        if (!ch) return;
-        return this.send(ws, { t: 'hist', ch: ch.id, before: +m.before || 0, ...this.history(ch.id, +m.before) });
+        if (!seeCh) return;
+        const o = { before: +m.before, after: +m.after, around: +m.around };
+        return this.send(ws, { t: 'hist', ch: ch.id, before: +m.before || 0, after: +m.after || 0, around: +m.around || 0, ...this.history(ch.id, o) });
       }
 
-      case 'read': {
-        if (!a.member || !this.channel(+m.ch) || !Number.isInteger(+m.id)) return;
-        this.sql.exec('INSERT INTO reads VALUES (?, ?, ?) ON CONFLICT (pid, ch) DO UPDATE SET id = MAX(id, excluded.id)', a.pid, +m.ch, +m.id);
+      case 'read':
+        if (!a.member || !seeCh || !Number.isInteger(+m.id)) return;
+        this.sql.exec('INSERT INTO reads VALUES (?, ?, ?) ON CONFLICT (pid, ch) DO UPDATE SET id = MAX(id, excluded.id)', a.pid, ch.id, +m.id);
         return;
-      }
 
       case 'typing': {
         const now = Date.now();
-        if (now - (a.typed || 0) < TYPING_MS || !this.channel(+m.ch)) return;
+        if (now - (a.typed || 0) < TYPING_MS || !seeCh) return;
         a.typed = now;
         ws.serializeAttachment(a);
-        return this.broadcast({ t: 'typing', ch: +m.ch, pid: a.pid }, ws);
+        return this.broadcastCh(ch.id, { t: 'typing', ch: ch.id, pid: a.pid }, ws);
       }
 
       case 'report':
         return this.report(ws, a, +m.id);
 
+      case 'pins': {
+        if (!seeCh) return;
+        const list = this.rows('SELECT m.* FROM msgs m JOIN pins p ON p.msg = m.id WHERE m.ch = ? ORDER BY p.ts DESC', ch.id);
+        return this.send(ws, { t: 'pins', ch: ch.id, msgs: this.decorate(list) });
+      }
+
+      case 'pin':
+      case 'unpin': {
+        const row = this.rows('SELECT id, ch, kind FROM msgs WHERE id = ?', +m.id)[0];
+        // In group DMs anyone can pin; in servers it takes the Messages permission.
+        if (!row || row.kind === 'join' || !(group ? a.member : this.can(a, P.MESSAGES))) return;
+        if (m.t === 'pin') {
+          if (this.rows('SELECT COUNT(*) AS n FROM pins WHERE ch = ?', row.ch)[0].n >= MAX_PINS) return notice('maxpins');
+          this.sql.exec('INSERT OR IGNORE INTO pins VALUES (?, ?, ?, ?)', row.id, row.ch, a.pid, Date.now());
+          this.sys(row.ch, `${a.name} pinned a message.`);
+        } else {
+          this.sql.exec('DELETE FROM pins WHERE msg = ?', row.id);
+        }
+        return this.broadcastCh(row.ch, { t: 'pin', id: row.id, on: m.t === 'pin' });
+      }
+
+      case 'search': {
+        const q = cleanText(m.q).slice(0, 50);
+        if (q.length < 2) return this.send(ws, { t: 'search', q, msgs: [] });
+        const like = '%' + q.replace(/[\\%_]/g, c => '\\' + c) + '%';
+        const roles = this.rolesOf(a.pid), chRoles = this.chanRoles();
+        const visible = this.allChannels().filter(c => this.canSee(a, c, roles, chRoles)).map(c => c.id);
+        if (!visible.length) return this.send(ws, { t: 'search', q, msgs: [] });
+        const list = this.rows(`SELECT * FROM msgs WHERE kind IN ('text', 'poll') AND body LIKE ? ESCAPE '\\' AND ch IN (${visible.map(() => '?').join(',')}) ORDER BY id DESC LIMIT 25`, like, ...visible);
+        return this.send(ws, { t: 'search', q, msgs: this.decorate(list) });
+      }
+
+      case 'lb': {
+        const boards = {};
+        for (const g of BOARDS) {
+          boards[g] = this.rows('SELECT s.pid, s.score, m.name, m.color, m.avatar FROM scores s JOIN members m ON m.pid = s.pid WHERE s.game = ? ORDER BY s.score DESC LIMIT 10', g);
+        }
+        const trivia = this.rows('SELECT t.pid, t.pts AS score, m.name, m.color, m.avatar FROM trivia_scores t JOIN members m ON m.pid = t.pid ORDER BY t.pts DESC LIMIT 10');
+        return this.send(ws, { t: 'lb', boards, trivia });
+      }
+
       case 'leave': {
-        if (!a.member || a.role === 'owner') return;
+        if (!a.member) return;
+        if (a.role === 'owner' && !group) return;
         for (const s of this.sockets().filter(s => s.deserializeAttachment().pid === a.pid)) this.shut(s, 'left');
         this.removeMember(a.pid);
+        if (group) {
+          const left = this.rows('SELECT pid FROM members ORDER BY joined').map(r => r.pid);
+          if (!left.length) { await hubStub(this.env).drop(this.code()); return this.destroy('deleted'); }
+          if (a.role === 'owner') this.handOver(left[0]);
+          this.sys(this.allChannels()[0].id, `${a.name} left the group.`);
+        }
         return this.touchHub();
       }
 
-      // ---- mods (and up) ----
-      case 'slow': {
-        const ch = this.channel(+m.ch), secs = +m.secs;
-        if (!mod || !ch || !SLOW_STEPS.includes(secs)) return;
-        this.sql.exec('UPDATE channels SET slow = ? WHERE id = ?', secs, ch.id);
-        this.sendChannels();
-        return this.sys(ch.id, secs ? `Slow mode is on: one message every ${secs} seconds.` : 'Slow mode is off.');
+      case 'group-add': {
+        if (!group || !a.member) return;
+        const target = String(m.pid || '');
+        if (!PID_RE.test(target) || this.member(target)) return;
+        if (this.memberCount() >= GROUP_SIZE) return notice('groupfull');
+        if (!(await userStub(this.env, a.pid).isFriend(target))) return notice('notfriend');
+        const prof = await userStub(this.env, target).profile();
+        if (!prof) return;
+        if (!(await userStub(this.env, target).addServer(this.code(), this.get('name'), '👥', 'group'))) return notice('toomanygroups');
+        this.sql.exec('INSERT OR IGNORE INTO members VALUES (?, ?, ?, ?, ?, ?, NULL)', target, prof.name, prof.color, prof.avatar, '', Date.now());
+        this.savePresence(target, prof);
+        this.sendMember(target);
+        this.post({ ...prof, role: '' }, this.allChannels()[0].id, 'join', '', null, Date.now());
+        return this.touchHub();
       }
+    }
 
-      case 'clear': {
-        const ch = this.channel(+m.ch);
-        if (!mod || !ch) return;
-        this.deleteMsgs(this.rows('SELECT id FROM msgs WHERE ch = ?', ch.id).map(r => r.id));
-        this.sendChannels();
-        return this.sys(ch.id, `${a.name} cleared the channel.`);
-      }
-
-      case 'chan-new': {
-        if (!mod) return;
-        if (this.rows('SELECT COUNT(*) AS n FROM channels')[0].n >= MAX_CHANNELS) return notice('maxchan');
-        const n = cleanChannelName(m.name);
-        if (n.error) return notice('channame', { detail: n.error });
-        const pos = this.rows('SELECT COALESCE(MAX(pos), 0) + 1 AS p FROM channels')[0].p;
-        const row = this.rows('INSERT INTO channels (name, pos) VALUES (?, ?) RETURNING id', n.name, pos)[0];
-        this.sendChannels();
-        return this.send(ws, { t: 'chan-made', ch: row.id });
-      }
-
-      case 'chan-edit': {
-        const ch = this.channel(+m.ch);
-        if (!mod || !ch) return;
-        if (m.name != null) {
+    // ---- channels, categories, roles (servers only) ----
+    if (!group) {
+      const chans = this.can(a, P.CHANNELS);
+      switch (m.t) {
+        case 'slow': {
+          const secs = +m.secs;
+          if (!chans || !ch || !SLOW_STEPS.includes(secs)) return;
+          this.sql.exec('UPDATE channels SET slow = ? WHERE id = ?', secs, ch.id);
+          this.sendChannels();
+          return this.sys(ch.id, secs ? `Slow mode is on: one message every ${secs} seconds.` : 'Slow mode is off.');
+        }
+        case 'clear':
+          if (!chans || !ch) return;
+          this.deleteMsgs(this.rows('SELECT id FROM msgs WHERE ch = ?', ch.id).map(r => r.id));
+          this.sendChannels();
+          return this.sys(ch.id, `${a.name} cleared the channel.`);
+        case 'chan-new': {
+          if (!chans) return;
+          if (this.rows('SELECT COUNT(*) AS n FROM channels')[0].n >= MAX_CHANNELS) return notice('maxchan');
           const n = cleanChannelName(m.name);
           if (n.error) return notice('channame', { detail: n.error });
-          this.sql.exec('UPDATE channels SET name = ? WHERE id = ?', n.name, ch.id);
+          const cat = Number.isInteger(+m.cat) && this.rows('SELECT 1 FROM cats WHERE id = ?', +m.cat).length ? +m.cat : null;
+          const pos = this.rows('SELECT COALESCE(MAX(pos), 0) + 1 AS p FROM channels')[0].p;
+          const row = this.rows('INSERT INTO channels (name, pos, cat) VALUES (?, ?, ?) RETURNING id', n.name, pos, cat)[0];
+          this.sendChannels();
+          return this.send(ws, { t: 'chan-made', ch: row.id });
         }
-        if (m.readonly != null) this.sql.exec('UPDATE channels SET readonly = ? WHERE id = ?', m.readonly ? 1 : 0, ch.id);
-        return this.sendChannels();
-      }
-
-      case 'chan-move': {
-        const list = this.channels().map(c => c.id);
-        const i = list.indexOf(+m.ch), j = i + (m.dir < 0 ? -1 : 1);
-        if (!mod || i < 0 || j < 0 || j >= list.length) return;
-        [list[i], list[j]] = [list[j], list[i]];
-        list.forEach((id, pos) => this.sql.exec('UPDATE channels SET pos = ? WHERE id = ?', pos, id));
-        return this.sendChannels();
-      }
-
-      case 'chan-del': {
-        const ch = this.channel(+m.ch);
-        if (!mod || !ch || this.channels().length <= 1) return;
-        this.deleteMsgs(this.rows('SELECT id FROM msgs WHERE ch = ?', ch.id).map(r => r.id));
-        this.sql.exec('DELETE FROM channels WHERE id = ?', ch.id);
-        this.sql.exec('DELETE FROM reads WHERE ch = ?', ch.id);
-        return this.sendChannels();
-      }
-
-      case 'lock':
-        if (!mod) return;
-        this.set('locked', m.on ? '1' : '0');
-        return this.broadcast({ t: 'srv', srv: this.info() });
-
-      case 'bans': {
-        if (!mod) return;
-        const list = this.rows("SELECT pid, name FROM blocks WHERE kind = 'ban' AND until > ?", Date.now());
-        return this.send(ws, { t: 'bans', list });
-      }
-
-      case 'unban':
-        if (!mod) return;
-        this.sql.exec("DELETE FROM blocks WHERE pid = ? AND kind = 'ban'", String(m.pid || ''));
-        return this.send(ws, { t: 'bans', list: this.rows("SELECT pid, name FROM blocks WHERE kind = 'ban' AND until > ?", Date.now()) });
-
-      // ---- owner (and site mods) ----
-      case 'srv-edit': {
-        if (!owner) return;
-        if (m.name != null) {
-          const n = cleanServerName(m.name);
-          if (n.error) return notice('srvname', { detail: n.error });
-          this.set('name', n.name);
+        case 'chan-edit': {
+          if (!chans || !ch) return;
+          if (m.name != null) {
+            const n = cleanChannelName(m.name);
+            if (n.error) return notice('channame', { detail: n.error });
+            this.sql.exec('UPDATE channels SET name = ? WHERE id = ?', n.name, ch.id);
+          }
+          if (m.readonly != null) this.sql.exec('UPDATE channels SET readonly = ? WHERE id = ?', m.readonly ? 1 : 0, ch.id);
+          if (m.cat !== undefined) {
+            const cat = m.cat != null && this.rows('SELECT 1 FROM cats WHERE id = ?', +m.cat).length ? +m.cat : null;
+            this.sql.exec('UPDATE channels SET cat = ? WHERE id = ?', cat, ch.id);
+          }
+          if (m.private != null) this.sql.exec('UPDATE channels SET private = ? WHERE id = ?', m.private ? 1 : 0, ch.id);
+          if (Array.isArray(m.roles)) {
+            const valid = new Set(this.rows('SELECT id FROM roles').map(r => r.id));
+            this.sql.exec('DELETE FROM chan_roles WHERE ch = ?', ch.id);
+            for (const r of m.roles.map(Number).filter(r => valid.has(r)).slice(0, MAX_ROLES)) this.sql.exec('INSERT OR IGNORE INTO chan_roles VALUES (?, ?)', ch.id, r);
+          }
+          return this.sendChannels();
         }
-        if (m.icon != null && EMOJI.has(m.icon)) this.set('icon', m.icon);
-        this.broadcast({ t: 'srv', srv: this.info() });
-        return this.touchHub();
-      }
+        case 'chan-move': {
+          if (!chans || !ch) return;
+          const all = this.allChannels();
+          const same = all.filter(c => (c.cat || null) === (ch.cat || null)).map(c => c.id);
+          const i = same.indexOf(ch.id), j = i + (m.dir < 0 ? -1 : 1);
+          if (i < 0 || j < 0 || j >= same.length) return;
+          const ids = all.map(c => c.id);
+          const ai = ids.indexOf(same[i]), aj = ids.indexOf(same[j]);
+          [ids[ai], ids[aj]] = [ids[aj], ids[ai]];
+          ids.forEach((id, pos) => this.sql.exec('UPDATE channels SET pos = ? WHERE id = ?', pos, id));
+          return this.sendChannels();
+        }
+        case 'chan-del':
+          if (!chans || !ch || this.rows('SELECT COUNT(*) AS n FROM channels')[0].n <= 1) return;
+          if (+this.get('tch') === ch.id) this.endTrivia(false);
+          this.deleteMsgs(this.rows('SELECT id FROM msgs WHERE ch = ?', ch.id).map(r => r.id));
+          this.sql.exec('DELETE FROM channels WHERE id = ?', ch.id);
+          this.sql.exec('DELETE FROM reads WHERE ch = ?', ch.id);
+          this.sql.exec('DELETE FROM chan_roles WHERE ch = ?', ch.id);
+          return this.sendChannels();
+        case 'cat-new': {
+          if (!chans) return;
+          if (this.rows('SELECT COUNT(*) AS n FROM cats')[0].n >= MAX_CATS) return notice('maxcat');
+          const n = cleanShort(m.name, 1, 24, 'Category names');
+          if (n.error) return notice('catname', { detail: n.error });
+          const pos = this.rows('SELECT COALESCE(MAX(pos), 0) + 1 AS p FROM cats')[0].p;
+          this.sql.exec('INSERT INTO cats (name, pos) VALUES (?, ?)', n.text, pos);
+          return this.sendChannels();
+        }
+        case 'cat-edit': {
+          if (!chans || !this.rows('SELECT 1 FROM cats WHERE id = ?', +m.id).length) return;
+          const n = cleanShort(m.name, 1, 24, 'Category names');
+          if (n.error) return notice('catname', { detail: n.error });
+          this.sql.exec('UPDATE cats SET name = ? WHERE id = ?', n.text, +m.id);
+          return this.sendChannels();
+        }
+        case 'cat-move': {
+          if (!chans) return;
+          const list = this.cats().map(c => c.id);
+          const i = list.indexOf(+m.id), j = i + (m.dir < 0 ? -1 : 1);
+          if (i < 0 || j < 0 || j >= list.length) return;
+          [list[i], list[j]] = [list[j], list[i]];
+          list.forEach((id, pos) => this.sql.exec('UPDATE cats SET pos = ? WHERE id = ?', pos, id));
+          return this.sendChannels();
+        }
+        case 'cat-del':
+          if (!chans) return;
+          this.sql.exec('UPDATE channels SET cat = NULL WHERE cat = ?', +m.id);
+          this.sql.exec('DELETE FROM cats WHERE id = ?', +m.id);
+          return this.sendChannels();
 
-      case 'srv-del': {
-        if (!owner) return;
-        const code = this.code();
-        await hubStub(this.env).drop(code);
-        return this.destroy('deleted');
+        case 'lock':
+          if (!this.can(a, P.SERVER)) return;
+          this.set('locked', m.on ? '1' : '0');
+          return this.broadcast({ t: 'srv', srv: this.info() });
+
+        case 'bans':
+          if (!this.can(a, P.MEMBERS)) return;
+          return this.send(ws, { t: 'bans', list: this.rows("SELECT pid, name FROM blocks WHERE kind = 'ban' AND until > ?", Date.now()) });
+
+        case 'unban':
+          if (!this.can(a, P.MEMBERS)) return;
+          this.sql.exec("DELETE FROM blocks WHERE pid = ? AND kind = 'ban'", String(m.pid || ''));
+          return this.send(ws, { t: 'bans', list: this.rows("SELECT pid, name FROM blocks WHERE kind = 'ban' AND until > ?", Date.now()) });
+
+        case 'role-new':
+        case 'role-edit':
+        case 'role-del':
+        case 'role-move':
+        case 'role-set':
+          return this.roleAction(ws, a, m);
       }
+    }
+
+    // ---- owner (and site mods); group names can be changed by the group's owner ----
+    if (m.t === 'srv-edit') {
+      if (!owner) return;
+      if (m.name != null) {
+        const n = cleanShort(m.name, 2, 30, group ? 'Group names' : 'Server names');
+        if (n.error) return notice('srvname', { detail: n.error });
+        this.set('name', n.text);
+      }
+      if (!group && m.icon != null && EMOJI.has(m.icon)) this.set('icon', m.icon);
+      this.broadcast({ t: 'srv', srv: this.info() });
+      return this.touchHub();
+    }
+    if (m.t === 'srv-del') {
+      if (!owner || group) return;
+      await hubStub(this.env).drop(this.code());
+      return this.destroy('deleted');
     }
 
     // The rest act on another person.
     const target = String(m.pid || '');
-    if (!mod || !PID_RE.test(target) || target === a.pid) return;
+    if (!PID_RE.test(target) || target === a.pid) return;
     const theirs = this.sockets().filter(s => s.deserializeAttachment().pid === target);
     const info = this.member(target) || (theirs[0] && theirs[0].deserializeAttachment())
       || this.rows('SELECT name, role, ip FROM msgs WHERE pid = ? ORDER BY id DESC LIMIT 1', target)[0];
     if (!info) return;
-    if (rank <= (RANK[info.role] || 1)) return;
-    const say = text => this.sys(+m.ch || 0, text);
+    if (this.levelOf(a.pid) <= this.levelOf(target)) return;
+    const say = text => { const c = ch || this.allChannels()[0]; if (c) this.sys(c.id, text); };
+    const canMembers = group ? owner : this.can(a, P.MEMBERS);
 
-    if (m.t === 'mute') {
+    if (m.t === 'mute' && canMembers) {
       const mins = Math.max(1, Math.min(1440, Math.round(+m.mins || 5)));
       const until = this.block(target, 'mute', mins, info.name);
       for (const s of theirs) this.send(s, { t: 'muted', until });
       say(`${info.name} was muted for ${mins >= 60 ? Math.round(mins / 60) + ' hour' + (mins >= 120 ? 's' : '') : mins + ' min'}.`);
-    } else if (m.t === 'unmute') {
+    } else if (m.t === 'unmute' && canMembers) {
       this.sql.exec("DELETE FROM blocks WHERE pid = ? AND kind = 'mute'", target);
       for (const s of theirs) this.send(s, { t: 'muted', until: 0 });
       say(`${info.name} can talk again.`);
-    } else if (m.t === 'kick') {
-      const until = this.block(target, 'kick', KICK_MIN, info.name);
+    } else if (m.t === 'kick' && canMembers) {
+      const until = group ? 0 : this.block(target, 'kick', KICK_MIN, info.name);
       for (const s of theirs) this.shut(s, 'kicked', { until });
       if (this.member(target)) this.removeMember(target);
-      say(`${info.name} was kicked.`);
-    } else if (m.t === 'sban') {
+      say(group ? `${info.name} was removed from the group.` : `${info.name} was kicked.`);
+    } else if (m.t === 'sban' && canMembers && !group) {
       this.block(target, 'ban', 60 * 24 * 365 * 10, info.name);
       for (const s of theirs) this.shut(s, 'sbanned');
       if (this.member(target)) this.removeMember(target);
       if (m.purge) this.deleteMsgs(this.rows('SELECT id FROM msgs WHERE pid = ?', target).map(r => r.id));
       say(`${info.name} was banned from the server.`);
     } else if (m.t === 'ban' && a.role === 'admin') {
-      const network = !!m.network;
-      await hubStub(this.env).ban(info.ip, target, info.name, network);
+      await hubStub(this.env).ban(info.ip, target, info.name, !!m.network);
       say(`${info.name} was banned.`);
-    } else if (m.t === 'role' && owner && this.member(target) && info.role !== 'owner' && (m.role === 'mod' || m.role === '')) {
-      this.sql.exec('UPDATE members SET role = ? WHERE pid = ?', m.role, target);
-      for (const s of theirs) {
-        const t = s.deserializeAttachment();
-        t.role = m.role;
-        s.serializeAttachment(t);
-        this.send(s, { t: 'role', role: m.role });
-      }
-      this.broadcast({ t: 'member', u: this.pubMember(this.member(target), theirs.length > 0) });
-      say(m.role === 'mod' ? `${info.name} is now a mod.` : `${info.name} is no longer a mod.`);
     }
     this.touchHub();
   }
 
-  say(ws, a, m, mod) {
+  handOver(pid) {
+    this.sql.exec("UPDATE members SET role = 'owner' WHERE pid = ?", pid);
+    this.set('owner', pid);
+    for (const s of this.sockets()) {
+      const t = s.deserializeAttachment();
+      if (t.pid === pid) { t.role = 'owner'; s.serializeAttachment(t); this.send(s, { t: 'role', role: 'owner' }); }
+    }
+    this.sendMember(pid);
+    this.broadcast({ t: 'srv', srv: this.info() });
+  }
+
+  // Custom roles. Someone with the Roles permission can only touch roles below their own
+  // highest role, and can't hand out permissions they don't have themselves.
+  roleAction(ws, a, m) {
+    if (!this.can(a, P.ROLES)) return;
+    const notice = (key, extra) => this.send(ws, { t: 'notice', key, ...extra });
+    const boss = a.role === 'owner' || a.role === 'admin';
+    const myLevel = this.levelOf(a.pid);
+    const myPerms = boss ? ALL : this.permsOf(a.pid);
+    const role = Number.isInteger(+m.id) ? this.rows('SELECT * FROM roles WHERE id = ?', +m.id)[0] : null;
+    const below = r => boss || r.pos + 1000 < myLevel;
+    const after = () => {
+      this.broadcast({ t: 'roles', roles: this.rolesList() });
+      for (const pid of new Set(this.rows('SELECT pid FROM member_roles').map(r => r.pid))) this.sendMember(pid);
+      this.sendChannels();
+    };
+    const fields = cur => {
+      const out = {};
+      if (m.name != null) { const n = cleanShort(m.name, 1, 20, 'Role names'); if (n.error) return { error: n.error }; out.name = n.text; }
+      if (m.color != null) { if (!HEX_RE.test(m.color)) return { error: 'Pick a colour.' }; out.color = m.color.toLowerCase(); }
+      if (m.perms != null) {
+        const want = (+m.perms | 0) & ALL;
+        const had = cur ? cur.perms : 0;
+        if (!boss && ((want & ~had) & ~myPerms)) return { error: "You can't give permissions you don't have." };
+        // Keep any permissions this person can't control exactly as they were.
+        out.perms = boss ? want : (want & myPerms) | (had & ~myPerms);
+      }
+      if (m.hoist != null) out.hoist = m.hoist ? 1 : 0;
+      return out;
+    };
+
+    if (m.t === 'role-new') {
+      if (this.rows('SELECT COUNT(*) AS n FROM roles')[0].n >= MAX_ROLES) return notice('maxroles');
+      const f = fields(null);
+      if (f.error) return notice('rolename', { detail: f.error });
+      const min = this.rows('SELECT MIN(pos) AS p FROM roles')[0].p;
+      const row = this.rows('INSERT INTO roles (name, color, perms, pos, hoist) VALUES (?, ?, ?, ?, ?) RETURNING id',
+        f.name || 'New role', f.color || '#a5b4ff', f.perms || 0, min == null ? 10 : min - 1, f.hoist == null ? 1 : f.hoist)[0];
+      after();
+      return this.send(ws, { t: 'role-made', id: row.id });
+    }
+    if (!role || !below(role)) return;
+    if (m.t === 'role-edit') {
+      const f = fields(role);
+      if (f.error) return notice('rolename', { detail: f.error });
+      for (const [k, v] of Object.entries(f)) this.sql.exec(`UPDATE roles SET ${k} = ? WHERE id = ?`, v, role.id);
+      return after();
+    }
+    if (m.t === 'role-del') {
+      this.sql.exec('DELETE FROM roles WHERE id = ?', role.id);
+      this.sql.exec('DELETE FROM member_roles WHERE role = ?', role.id);
+      this.sql.exec('DELETE FROM chan_roles WHERE role = ?', role.id);
+      return after();
+    }
+    if (m.t === 'role-move') {
+      const list = this.rows('SELECT * FROM roles ORDER BY pos DESC');
+      const i = list.findIndex(r => r.id === role.id), j = i + (m.dir < 0 ? -1 : 1); // up = earlier in the list = higher
+      if (j < 0 || j >= list.length || !below(list[j])) return;
+      this.sql.exec('UPDATE roles SET pos = ? WHERE id = ?', list[j].pos, role.id);
+      this.sql.exec('UPDATE roles SET pos = ? WHERE id = ?', role.pos, list[j].id);
+      return after();
+    }
+    if (m.t === 'role-set') {
+      const target = String(m.pid || '');
+      const mem = this.member(target);
+      if (!mem || mem.role === 'owner') return;
+      if (!boss && target !== a.pid && this.levelOf(target) >= myLevel) return;
+      if (m.on) this.sql.exec('INSERT OR IGNORE INTO member_roles VALUES (?, ?)', target, role.id);
+      else this.sql.exec('DELETE FROM member_roles WHERE pid = ? AND role = ?', target, role.id);
+      this.sendMember(target);
+      // Their channel list may change (private channels).
+      for (const s of this.sockets()) {
+        const t = s.deserializeAttachment();
+        if (t.pid === target) this.send(s, { t: 'channels', channels: this.channels(t), cats: this.cats() });
+      }
+    }
+  }
+
+  makePoll(ws, a, ch, q, opts) {
+    const notice = (key, extra) => this.send(ws, { t: 'notice', key, ...extra });
+    if (!a.member && a.role !== 'admin') return;
+    if (ch.readonly && !this.staff(a)) return notice('readonly');
+    const muted = this.blockedUntil(a.pid, 'mute');
+    if (muted) return notice('muted', { until: muted });
+    const qq = cleanShort(q, 1, 120, 'Poll questions');
+    if (qq.error) return notice('poll', { detail: qq.error });
+    const list = (Array.isArray(opts) ? opts : []).map(o => cleanText(o)).filter(Boolean);
+    if (list.length < 2 || list.length > 6) return notice('poll', { detail: 'Polls need 2 to 6 options.' });
+    for (const o of list) {
+      const c = cleanShort(o, 1, 60, 'Poll options');
+      if (c.error) return notice('poll', { detail: c.error });
+    }
+    const now = Date.now();
+    if (a.role !== 'admin' && now - (a.last || 0) < GAP_MS) return notice('slow', { wait: GAP_MS - (now - a.last) });
+    a.last = now;
+    ws.serializeAttachment(a);
+    this.post(a, ch.id, 'poll', JSON.stringify({ q: qq.text, o: list }), null, now);
+  }
+
+  // Slash commands. Their results are worked out here, so nobody can fake a dice roll.
+  command(ws, a, ch, text) {
+    const [cmd, ...rest] = text.slice(1).split(/\s+/);
+    const arg = rest.join(' ').trim();
+    switch ((cmd || '').toLowerCase()) {
+      case 'roll': {
+        const mm = (arg || 'd6').toLowerCase().match(/^(\d{1,2})?d(\d{1,4})$|^(\d{1,4})$/);
+        if (!mm) return { error: 'roll' };
+        const n = mm[3] ? 1 : +(mm[1] || 1), sides = +(mm[3] || mm[2]);
+        if (n < 1 || n > 10 || sides < 2 || sides > 1000) return { error: 'roll' };
+        const rolls = Array.from({ length: n }, () => 1 + randInt(sides));
+        return { kind: 'roll', body: JSON.stringify({ spec: `${n}d${sides}`, rolls, total: rolls.reduce((x, y) => x + y, 0) }) };
+      }
+      case 'flip':
+      case 'coinflip':
+        return { kind: 'flip', body: JSON.stringify({ r: randInt(2) ? 'heads' : 'tails' }) };
+      case '8ball': {
+        const q = cleanShort(arg, 1, 150, 'Questions');
+        if (q.error) return { error: 'eightball' };
+        return { kind: '8ball', body: JSON.stringify({ q: q.text, a: EIGHT_BALL[randInt(EIGHT_BALL.length)] }) };
+      }
+      case 'poll': {
+        const parts = arg.split('|').map(s => s.trim());
+        this.makePoll(ws, a, ch, parts[0], parts.slice(1));
+        return { done: true };
+      }
+      case 'trivia': {
+        if (arg === 'stop') {
+          if (!this.get('tend')) return { done: true };
+          if (a.pid !== this.get('tby') && !this.staff(a)) return { error: 'triviastop' };
+          this.endTrivia(true);
+          return { done: true };
+        }
+        if (this.get('tend')) return { error: 'triviaon' };
+        const i = randInt(TRIVIA.length);
+        this.set('tq', i); this.set('tch', ch.id); this.set('tby', a.pid); this.set('tend', Date.now() + TRIVIA_MS);
+        this.bot(ch.id, 'trivia', { q: TRIVIA[i][0], secs: TRIVIA_MS / 1000, by: a.name });
+        this.broadcastCh(ch.id, { t: 'trivia', ch: ch.id, on: true });
+        this.schedule();
+        return { done: true };
+      }
+      case 'help':
+        this.send(ws, { t: 'notice', key: 'help' });
+        return { done: true };
+      default:
+        return { error: 'nocmd' };
+    }
+  }
+
+  clearTrivia() { for (const k of ['tq', 'tch', 'tby', 'tend']) this.sql.exec('DELETE FROM meta WHERE k = ?', k); }
+
+  endTrivia(reveal) {
+    const i = this.get('tq'), ch = +this.get('tch');
+    this.clearTrivia();
+    if (this.channel(ch)) {
+      if (reveal && i != null) this.bot(ch, 'trivia-end', { a: TRIVIA[+i][1][0], q: TRIVIA[+i][0] });
+      this.broadcastCh(ch, { t: 'trivia', ch, on: false });
+    }
+    this.schedule();
+  }
+
+  say(ws, a, m) {
     const now = Date.now();
     const notice = (key, extra) => this.send(ws, { t: 'notice', key, ...extra });
     if (!a.member && a.role !== 'admin') return;
     const ch = this.channel(+m.ch);
-    if (!ch) return;
-    if (ch.readonly && !mod) return notice('readonly');
+    if (!ch || !this.canSee(a, ch)) return;
+    const staff = this.staff(a);
+    if (ch.readonly && !staff) return notice('readonly');
     const muted = this.blockedUntil(a.pid, 'mute');
     if (muted) return notice('muted', { until: muted });
 
-    const b = readBody(m);
+    let b = readBody(m);
     if (!b) return;
     if (b.error) return notice(b.error);
 
     if (a.role !== 'admin') {
-      const gap = mod ? GAP_MS / 2 : Math.max(GAP_MS, ch.slow * 1000);
+      const gap = staff ? GAP_MS / 2 : Math.max(GAP_MS, ch.slow * 1000);
       const f = flood(a, ch.id + ':' + b.kind + ':' + b.body.toLowerCase(), now, gap);
       if (f) {
         ws.serializeAttachment(a);
         if (f.key === 'muted') return notice('muted', { until: this.block(a.pid, 'mute', f.mins, a.name), auto: true });
         return notice(f.key, f);
       }
+    }
+    if (b.kind === 'text' && /^\/[a-z0-9]/i.test(b.body)) {
+      ws.serializeAttachment(a);
+      const r = this.command(ws, a, ch, b.body);
+      if (r.error) return notice(r.error);
+      if (r.done) { a.last = now; ws.serializeAttachment(a); return; }
+      b = r;
     }
     if (b.kind === 'text') {
       const bad = checkText(b.body);
@@ -1012,13 +1546,26 @@ export class ChatServer extends Base {
     a.typed = 0; // the message clears "typing…" on everyone's screen, so allow it again straight away
     ws.serializeAttachment(a);
     this.post(a, ch.id, b.kind, b.body, reply, now);
+
+    // A trivia answer?
+    if (b.kind === 'text' && this.get('tend') && +this.get('tch') === ch.id) {
+      const q = TRIVIA[+this.get('tq')];
+      if (q && q[1].some(ans => normAnswer(ans) === normAnswer(b.body))) {
+        this.sql.exec('INSERT INTO trivia_scores VALUES (?, 1) ON CONFLICT (pid) DO UPDATE SET pts = pts + 1', a.pid);
+        const pts = this.rows('SELECT pts FROM trivia_scores WHERE pid = ?', a.pid)[0].pts;
+        this.clearTrivia();
+        this.bot(ch.id, 'trivia-win', { name: a.name, a: q[1][0], pts });
+        this.broadcastCh(ch.id, { t: 'trivia', ch: ch.id, on: false });
+        this.schedule();
+      }
+    }
   }
 
   // Anyone can report a message. Site mods see it in Mod tools, and once REPORT_HIDE
   // different people report the same message it's removed automatically.
   report(ws, a, id) {
     const m = this.rows('SELECT id, ch, pid, name, role, kind, body FROM msgs WHERE id = ?', id)[0];
-    if (!m || m.pid === a.pid || m.kind === 'join') return;
+    if (!m || m.pid === a.pid || m.kind === 'join' || m.role === 'bot' || !this.canSee(a, this.channel(m.ch))) return;
     const now = Date.now();
     if (now - (a.rStart || 0) > 60e3) { a.rStart = now; a.rN = 0; }
     if (++a.rN > REPORTS_PER_MIN) { ws.serializeAttachment(a); return; }
@@ -1030,8 +1577,8 @@ export class ChatServer extends Base {
       this.deleteMsgs([id]);
       return this.sys(m.ch, 'A message was removed after people reported it.');
     }
-    const chName = (this.channel(m.ch) || {}).name;
-    this.ctx.waitUntil(hubStub(this.env).report(this.code(), id, { ch: chName, kind: m.kind, body: m.body, name: m.name, pid: m.pid, n }).catch(() => {}));
+    const where = this.isGroup() ? 'group DM: ' + this.get('name') : (this.channel(m.ch) || {}).name;
+    this.ctx.waitUntil(hubStub(this.env).report(this.code(), id, { ch: where, kind: m.kind, body: m.body, name: m.name, pid: m.pid, n }).catch(() => {}));
   }
 
   // After a connection ends: tell everyone if that person has no other tab open here.
@@ -1042,16 +1589,20 @@ export class ChatServer extends Base {
       else this.broadcast({ t: 'gone', pid: a.pid });
     }
     this.touchHub();
-    if (!this.sockets().length) this.ctx.storage.setAlarm(+(this.get('active') || Date.now()) + IDLE_MS);
+    this.schedule();
   }
 
   async alarm() {
-    if (this.sockets().length || !this.code()) return;
-    const active = +(this.get('active') || 0);
-    if (Date.now() - active < IDLE_MS) return this.ctx.storage.setAlarm(active + IDLE_MS);
-    const code = this.code();
-    await this.destroy('expired');
-    await hubStub(this.env).drop(code);
+    if (!this.code()) return;
+    const tend = +(this.get('tend') || 0);
+    if (tend && Date.now() >= tend - 500) this.endTrivia(true);
+    if (!this.sockets().length && Date.now() - +(this.get('active') || 0) >= IDLE_MS) {
+      const code = this.code();
+      await this.destroy('expired');
+      await hubStub(this.env).drop(code);
+      return;
+    }
+    this.schedule();
   }
 }
 
@@ -1068,37 +1619,78 @@ export class ChatUser extends Base {
       CREATE TABLE IF NOT EXISTS dm_msgs (id INTEGER PRIMARY KEY AUTOINCREMENT, other TEXT NOT NULL, mid TEXT NOT NULL, mine INTEGER NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, edited INTEGER, ts INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS dm_other ON dm_msgs (other, id);
       CREATE UNIQUE INDEX IF NOT EXISTS dm_mid ON dm_msgs (other, mid);
+      CREATE TABLE IF NOT EXISTS friends (pid TEXT PRIMARY KEY, name TEXT NOT NULL, color TEXT, avatar TEXT, since INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS freqs (pid TEXT PRIMARY KEY, name TEXT NOT NULL, color TEXT, avatar TEXT, dir TEXT NOT NULL, ts INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS myscores (game TEXT PRIMARY KEY, score INTEGER NOT NULL);
     `);
+    this.addColumn('servers', 'kind', "TEXT NOT NULL DEFAULT 'server'");
+    this.online = new Map(); // which friends are online (refreshed when you connect)
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
   }
 
+  // Chat connections only; the "playing" connections from game pages are kept apart.
+  sockets(except) { return super.sockets(except).filter(ws => !ws.deserializeAttachment().play); }
+  playSockets() { return super.sockets().filter(ws => ws.deserializeAttachment().play); }
+
   // ---- RPC ----
+
+  game() {
+    if (this.get('showGame') === '0') return null;
+    const live = this.playSockets().map(ws => ws.deserializeAttachment()).sort((x, y) => y.since - x.since);
+    return live.length ? live[0].play : null;
+  }
+
+  scores() {
+    const out = {};
+    for (const r of this.rows('SELECT game, score FROM myscores')) out[r.game] = r.score;
+    return out;
+  }
 
   profile() {
     const pid = this.get('pid'), name = this.get('name');
-    return pid && name ? { pid, name, color: this.get('color'), avatar: this.get('avatar') } : null;
+    if (!pid || !name) return null;
+    return {
+      pid, name, color: this.get('color'), avatar: this.get('avatar'),
+      bio: this.get('bio') || '', status: this.get('status') || 'online', showGame: this.get('showGame') !== '0',
+      game: this.game(), scores: this.scores()
+    };
   }
 
-  setProfile(pid, name, color, avatar) {
-    const n = cleanName(name);
+  setProfile(pid, b) {
+    const n = cleanName(b.name);
     if (n.error) return { error: 'name', detail: n.error };
+    const bio = cleanShort(b.bio || '', 0, 120, 'Bios');
+    if (bio.error) return { error: 'bio', detail: bio.error };
     this.set('pid', pid);
     this.set('name', n.name);
-    this.set('color', COLORS.includes(color) ? color : colorFor(pid));
-    this.set('avatar', EMOJI.has(avatar) ? avatar : '');
+    this.set('color', COLORS.includes(b.color) ? b.color : colorFor(pid));
+    this.set('avatar', EMOJI.has(b.avatar) ? b.avatar : '');
+    this.set('bio', bio.text);
+    this.set('status', STATUSES.has(b.status) ? b.status : 'online');
+    if (b.showGame != null) this.set('showGame', b.showGame ? '1' : '0');
     const me = this.profile();
     this.broadcast({ t: 'me', me });
+    this.infoToServers();
     return { me };
   }
 
-  serverList() { return this.rows('SELECT code, name, icon FROM servers ORDER BY joined'); }
-  serverCodes() { return this.serverList().map(s => s.code); }
-  canJoin() { return this.serverList().length < MAX_JOINED; }
+  // Tells every server and group you're in about your profile, status and game.
+  infoToServers() {
+    const prof = this.profile();
+    if (!prof) return;
+    const codes = this.rows('SELECT code FROM servers').map(r => r.code);
+    this.ctx.waitUntil(Promise.allSettled(codes.map(c => srvStub(this.env, c).setInfo(prof))));
+  }
 
-  addServer(code, name, icon) {
+  serverList() { return this.rows('SELECT code, name, icon, kind FROM servers ORDER BY joined'); }
+  serverCodes() { return this.rows("SELECT code FROM servers WHERE kind = 'server'").map(s => s.code); }
+  canJoin(kind) { return this.rows('SELECT COUNT(*) AS n FROM servers WHERE kind = ?', kind || 'server')[0].n < (kind === 'group' ? MAX_GROUPS : MAX_JOINED); }
+
+  addServer(code, name, icon, kind) {
+    kind = kind === 'group' ? 'group' : 'server';
     if (this.rows('SELECT 1 FROM servers WHERE code = ?', code).length) return true;
-    if (!this.canJoin()) return false;
-    this.sql.exec('INSERT INTO servers VALUES (?, ?, ?, ?)', code, name || code, icon || '', Date.now());
+    if (!this.canJoin(kind)) return false;
+    this.sql.exec('INSERT INTO servers (code, name, icon, joined, kind) VALUES (?, ?, ?, ?, ?)', code, name || code, icon || '', Date.now(), kind);
     this.broadcast({ t: 'servers', list: this.serverList(), added: code });
     return true;
   }
@@ -1108,20 +1700,23 @@ export class ChatUser extends Base {
     this.broadcast({ t: 'servers', list: this.serverList(), removed: code, reason });
   }
 
-  shutdown(reason) { for (const ws of this.sockets()) this.shut(ws, reason || 'closed'); }
+  shutdown(reason) {
+    for (const ws of this.ctx.getWebSockets()) if (ws.deserializeAttachment()) this.shut(ws, reason || 'closed');
+  }
 
   isBlocked(pid) { return this.rows('SELECT 1 FROM blocked WHERE pid = ?', pid).length > 0; }
+  isFriend(pid) { return this.rows('SELECT 1 FROM friends WHERE pid = ?', pid).length > 0; }
   shares(codes) { const mine = new Set(this.serverCodes()); return (codes || []).some(c => mine.has(c)); }
+  allowed(from, codes) { return !this.isBlocked(from) && (this.isFriend(from) || this.shares(codes)); }
 
-  // Someone wants to DM this person: only allowed if they share a server and aren't blocked.
-  peek(from, codes) {
-    if (this.isBlocked(from) || !this.shares(codes)) return null;
-    return this.profile();
-  }
+  // Someone wants to DM this person: allowed for friends and for people who share a server.
+  peek(from, codes) { return this.allowed(from, codes) ? this.profile() : null; }
+
+  isOnline() { return this.sockets().length > 0; }
 
   deliver(from, codes, m) {
     if (!this.profile()) return { error: 'nodm' };
-    if (this.isBlocked(from.pid) || !this.shares(codes)) return { error: 'nodm' };
+    if (!this.allowed(from.pid, codes)) return { error: 'nodm' };
     this.sql.exec(
       `INSERT INTO dms (other, name, color, avatar, last) VALUES (?, ?, ?, ?, ?)
        ON CONFLICT (other) DO UPDATE SET name = excluded.name, color = excluded.color, avatar = excluded.avatar, last = excluded.last, hidden = 0`,
@@ -1147,6 +1742,63 @@ export class ChatUser extends Base {
     if (!this.isBlocked(from)) this.broadcast({ t: 'dm-typing', pid: from });
   }
 
+  // ---- friends (RPC from the other person's ChatUser) ----
+
+  friendRequest(from, codes) {
+    if (this.isBlocked(from.pid) || !this.profile()) return { error: 'nofriend' };
+    if (this.isFriend(from.pid)) return { ok: true, friends: true };
+    if (!this.shares(codes)) return { error: 'nofriend' };
+    if (this.rows('SELECT COUNT(*) AS n FROM friends')[0].n >= MAX_FRIENDS) return { error: 'friendsfull' };
+    if (this.rows("SELECT 1 FROM freqs WHERE pid = ? AND dir = 'out'", from.pid).length) {
+      // We had asked them too: that's a yes from both sides.
+      this.addFriend(from);
+      return { ok: true, friends: true };
+    }
+    this.sql.exec("INSERT OR REPLACE INTO freqs VALUES (?, ?, ?, ?, 'in', ?)", from.pid, from.name, from.color, from.avatar, Date.now());
+    this.pushFriends();
+    return { ok: true };
+  }
+
+  friendAccepted(from) {
+    if (!this.rows("SELECT 1 FROM freqs WHERE pid = ? AND dir = 'out'", from.pid).length) return false;
+    this.online.set(from.pid, true);
+    this.addFriend(from);
+    return true;
+  }
+
+  friendRemoved(from) {
+    this.sql.exec('DELETE FROM friends WHERE pid = ?', from);
+    this.sql.exec('DELETE FROM freqs WHERE pid = ?', from);
+    this.pushFriends();
+  }
+
+  friendOnline(pid, on) {
+    if (!this.isFriend(pid)) return;
+    this.online.set(pid, on);
+    this.broadcast({ t: 'friend-online', pid, on });
+  }
+
+  addFriend(p) {
+    this.sql.exec('DELETE FROM freqs WHERE pid = ?', p.pid);
+    this.sql.exec('INSERT OR REPLACE INTO friends VALUES (?, ?, ?, ?, ?)', p.pid, p.name, p.color, p.avatar, Date.now());
+    this.pushFriends();
+  }
+
+  friendsData() {
+    return {
+      friends: this.rows('SELECT pid, name, color, avatar, since FROM friends ORDER BY name').map(f => ({ ...f, online: !!this.online.get(f.pid) })),
+      requests: this.rows('SELECT pid, name, color, avatar, dir, ts FROM freqs ORDER BY ts DESC')
+    };
+  }
+  pushFriends() { this.broadcast({ t: 'friends', ...this.friendsData() }); }
+
+  // Tells your friends when you come online or go offline.
+  tellFriends(on) {
+    const pid = this.get('pid');
+    const list = this.rows('SELECT pid FROM friends').map(r => r.pid);
+    if (pid && list.length) this.ctx.waitUntil(Promise.allSettled(list.map(f => userStub(this.env, f).friendOnline(pid, on))));
+  }
+
   // ---- internals ----
 
   trim(other) {
@@ -1168,25 +1820,76 @@ export class ChatUser extends Base {
 
   blockedList() { return this.rows('SELECT pid, name FROM blocked'); }
 
-  fetch(req) {
+  async fetch(req) {
     const pid = req.headers.get('X-Chat-Pid');
     if (!this.get('pid')) this.set('pid', pid);
+    const play = req.headers.get('X-Chat-Play');
+    if (play) {
+      // A game page saying "I'm playing this". Only for people with a chat profile.
+      if (!this.profile()) return refuseIn(this.ctx, 'noprofile');
+      const before = this.game();
+      const [client, server] = Object.values(new WebSocketPair());
+      this.ctx.acceptWebSocket(server, ['play']);
+      server.serializeAttachment({ pid, play, since: Date.now() });
+      if (this.game() !== before) this.infoToServers();
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
     const mine = this.sockets();
     if (mine.length >= TABS + 2) this.shut(mine[0], 'replaced');
+    const wasOnline = this.sockets().length > 0;
+    // Find out which friends are online, once per connection.
+    const friends = this.rows('SELECT pid FROM friends').map(r => r.pid);
+    const res = await Promise.allSettled(friends.map(f => userStub(this.env, f).isOnline()));
+    friends.forEach((f, i) => this.online.set(f, res[i].status === 'fulfilled' && !!res[i].value));
+
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server);
     server.serializeAttachment({ pid, admin: req.headers.get('X-Chat-Admin') === '1', last: 0 });
-    this.send(server, { t: 'hello', me: this.profile(), servers: this.serverList(), dms: this.convs(), blocked: this.blockedList() });
+    this.send(server, { t: 'hello', me: this.profile(), servers: this.serverList(), dms: this.convs(), blocked: this.blockedList(), ...this.friendsData() });
+    if (!wasOnline && this.profile()) this.tellFriends(true);
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  gone(a) {
+    if (!a) return;
+    if (a.play) return this.infoToServers();
+    if (!this.sockets().length) this.tellFriends(false);
   }
 
   async webSocketMessage(ws, raw) {
     const p = this.parse(ws, raw);
-    if (!p) return;
+    if (!p || p.a.play) return;
     const { m, a } = p;
     const notice = (key, extra) => this.send(ws, { t: 'notice', key, ...extra });
     const me = this.profile();
     if (!me) return;
+
+    if (m.t === 'scores') {
+      let changed = false;
+      for (const [g, n] of Object.entries(cleanScores(m.s))) {
+        const had = this.rows('SELECT score FROM myscores WHERE game = ?', g)[0];
+        if (!had || n > had.score) { this.sql.exec('INSERT OR REPLACE INTO myscores VALUES (?, ?)', g, n); changed = true; }
+      }
+      if (changed) this.infoToServers();
+      return;
+    }
+
+    if (m.t === 'group-new') {
+      const pids = [...new Set((Array.isArray(m.pids) ? m.pids : []).map(String))].filter(x => PID_RE.test(x) && x !== me.pid);
+      if (pids.length < 1 || pids.length > GROUP_SIZE - 1) return notice('groupsize');
+      if (!pids.every(x => this.isFriend(x))) return notice('notfriend');
+      if (!this.canJoin('group')) return notice('toomanygroups');
+      const profs = (await Promise.allSettled(pids.map(x => userStub(this.env, x).profile()))).map(r => r.status === 'fulfilled' ? r.value : null).filter(Boolean);
+      if (!profs.length) return notice('groupsize');
+      const nm = cleanShort(m.name || '', 0, 30, 'Group names');
+      if (nm.error) return notice('srvname', { detail: nm.error });
+      const name = nm.text || [me.name, ...profs.map(x => x.name)].join(', ').slice(0, 30);
+      const r = await hubStub(this.env).createGroup(me, profs, name);
+      if (r.error) return notice(r.error === 'full' ? 'groupsite' : r.error);
+      return this.send(ws, { t: 'group-made', code: r.code });
+    }
+
     const other = String(m.pid || '');
     if (!PID_RE.test(other) || other === me.pid) return;
 
@@ -1210,7 +1913,8 @@ export class ChatUser extends Base {
       }
 
       case 'dm-say':
-      case 'dm-sticker': {
+      case 'dm-sticker':
+      case 'dm-invite': {
         if (this.isBlocked(other)) return notice('youblocked');
         if (!this.rows('SELECT 1 FROM dms WHERE other = ?', other).length) return notice('nodm');
         const now = Date.now();
@@ -1303,12 +2007,53 @@ export class ChatUser extends Base {
         const n = cleanName(m.name);
         this.sql.exec('INSERT OR REPLACE INTO blocked VALUES (?, ?)', other, c ? c.name : n.name || 'Someone');
         this.sql.exec('UPDATE dms SET hidden = 1 WHERE other = ?', other);
+        if (this.isFriend(other) || this.rows('SELECT 1 FROM freqs WHERE pid = ?', other).length) {
+          this.friendRemoved(other);
+          this.ctx.waitUntil(userStub(this.env, other).friendRemoved(me.pid).catch(() => {}));
+        }
         return this.broadcast({ t: 'blocked', list: this.blockedList(), dms: this.convs() });
       }
 
       case 'unblock':
         this.sql.exec('DELETE FROM blocked WHERE pid = ?', other);
         return this.broadcast({ t: 'blocked', list: this.blockedList(), dms: this.convs() });
+
+      case 'friend-req': {
+        if (this.isBlocked(other)) return notice('youblocked');
+        if (this.isFriend(other)) return;
+        if (this.rows('SELECT COUNT(*) AS n FROM friends')[0].n >= MAX_FRIENDS) return notice('friendsfull');
+        const incoming = this.rows("SELECT * FROM freqs WHERE pid = ? AND dir = 'in'", other)[0];
+        if (incoming) {
+          // They already asked us, so this is a yes.
+          if (await userStub(this.env, other).friendAccepted(me)) { this.online.set(other, true); this.addFriend(incoming); }
+          return;
+        }
+        const r = await userStub(this.env, other).friendRequest(me, this.serverCodes());
+        if (r.error) return notice(r.error);
+        const them = await userStub(this.env, other).profile();
+        if (!them) return;
+        if (r.friends) { this.online.set(other, true); return this.addFriend(them); }
+        this.sql.exec("INSERT OR REPLACE INTO freqs VALUES (?, ?, ?, ?, 'out', ?)", other, them.name, them.color, them.avatar, Date.now());
+        this.pushFriends();
+        return notice('friendsent');
+      }
+
+      case 'friend-accept': {
+        const req = this.rows("SELECT * FROM freqs WHERE pid = ? AND dir = 'in'", other)[0];
+        if (!req) return;
+        if (this.rows('SELECT COUNT(*) AS n FROM friends')[0].n >= MAX_FRIENDS) return notice('friendsfull');
+        if (await userStub(this.env, other).friendAccepted(me)) {
+          this.online.set(other, !!(await userStub(this.env, other).isOnline()));
+          return this.addFriend(req);
+        }
+        // Their request is gone (they cancelled it).
+        this.sql.exec('DELETE FROM freqs WHERE pid = ?', other);
+        return this.pushFriends();
+      }
+
+      case 'friend-remove':
+        this.friendRemoved(other);
+        return userStub(this.env, other).friendRemoved(me.pid).catch(() => {});
     }
   }
 }

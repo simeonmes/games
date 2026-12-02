@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#070a16">
 <title>Chat</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>💬</text></svg>">
-<link rel="stylesheet" href="style.css?v=3">
+<link rel="stylesheet" href="style.css?v=4">
 </head>
 <body>
 <div id="app">
@@ -31,9 +31,10 @@
         <nav id="chanList" aria-label="Channels"></nav>
       </div>
       <div id="dmWrap" hidden>
-        <div class="side-label"><span>Direct messages</span></div>
+        <button id="friendsBtn" class="chan friends-btn"><span class="hash">👋</span><span class="nm">Friends</span><span class="count" id="reqCount" hidden></span></button>
+        <div class="side-label"><span>Direct messages</span><button id="newGroupBtn" class="mini" title="New group DM">＋</button></div>
         <nav id="dmList" aria-label="Direct messages"></nav>
-        <p class="side-hint" id="dmHint">You can message anyone who's in a server with you. Click their name to start.</p>
+        <p class="side-hint" id="dmHint">You can message your friends and anyone who's in a server with you. Click their name to start.</p>
       </div>
     </div>
     <footer id="mePanel">
@@ -53,7 +54,10 @@
       <span id="headTags"></span>
       <div class="head-actions">
         <span id="status" class="status"></span>
-        <button id="chanToolsBtn" class="btn ghost" hidden>Channel settings</button>
+        <button id="pinsBtn" class="icon-btn small" title="Pinned messages" hidden>📌</button>
+        <button id="searchBtn" class="icon-btn small" title="Search" hidden>🔍</button>
+        <button id="lbBtn" class="icon-btn small" title="Leaderboards" hidden>🏆</button>
+        <button id="chanToolsBtn" class="icon-btn small" title="Channel settings" hidden>⚙</button>
         <button id="membersBtn" class="btn ghost" title="Members">👥 <span id="memberCount">0</span></button>
       </div>
     </header>
@@ -74,8 +78,19 @@
       </div>
     </section>
 
+    <section id="friendsView" hidden>
+      <div class="friends-head">
+        <h2>Friends</h2>
+        <button id="newGroupBtn2" class="btn ghost">New group DM</button>
+      </div>
+      <p class="sub">Send friend requests from someone's name in a server. Friends can DM you and be added to group DMs.</p>
+      <div id="reqList"></div>
+      <div id="friendList"></div>
+    </section>
+
     <section id="log" aria-live="polite" aria-label="Messages"></section>
     <button id="newMsgs" hidden>New messages ↓</button>
+    <button id="presentBar" hidden>You're looking at older messages · Jump to present ↓</button>
 
     <div id="typing" aria-live="polite"></div>
     <div id="notice" role="status" hidden></div>
@@ -91,6 +106,7 @@
         <div id="stickers" class="menu sticker-grid" hidden></div>
       </div>
       <button type="button" id="imgBtn" class="icon-btn" title="Send an image (you can also paste or drag one in)">🖼️</button>
+      <button type="button" id="pollBtn" class="icon-btn" title="Make a poll">📊</button>
       <input type="file" id="imgFile" accept="image/png,image/jpeg,image/gif,image/webp" hidden>
       <input id="input" maxlength="400" placeholder="Message" aria-label="Message">
       <span id="count"></span>
@@ -129,6 +145,19 @@
     <div id="avatarGrid" class="pick-grid"></div>
     <label>Colour</label>
     <div id="colorGrid" class="pick-grid colors"></div>
+    <label for="bioInput">About me <span class="sub">(optional)</span></label>
+    <input id="bioInput" maxlength="120" autocomplete="off" placeholder="Favourite game, what you're into…">
+    <div class="two-col">
+      <div>
+        <label for="statusSel">Status</label>
+        <select id="statusSel">
+          <option value="online">🟢 Online</option>
+          <option value="away">🌙 Away</option>
+          <option value="dnd">⛔ Do not disturb</option>
+        </select>
+      </div>
+      <label class="check bottom"><input type="checkbox" id="showGame"> Show what game I'm playing</label>
+    </div>
     <p class="err" id="profileErr"></p>
     <div class="dlg-actions">
       <button type="button" id="profileCancel" class="btn ghost" hidden>Cancel</button>
@@ -136,6 +165,12 @@
     </div>
   </form>
   <div id="accountSec" hidden>
+    <section class="dlg-sec">
+      <h3>Notifications</h3>
+      <label class="check"><input type="checkbox" id="notifSound"> Play a sound for DMs and @mentions</label>
+      <label class="check"><input type="checkbox" id="notifDesktop"> Show a notification when the chat tab isn't open</label>
+      <p class="sub">"Do not disturb" turns both off. You can also mute a single server from its menu.</p>
+    </section>
     <section class="dlg-sec">
       <h3>Recovery code</h3>
       <p class="sub">This code <b>is</b> your account. Write it down to use your profile, servers and DMs on another device. Anyone who has it can chat as you, so keep it secret.</p>
@@ -202,6 +237,11 @@
       <button class="btn">Save</button>
     </div>
   </form>
+  <section class="dlg-sec" id="rolesSec">
+    <div class="sec-head"><h3>Roles</h3><button type="button" id="roleNew" class="btn ghost">New role</button></div>
+    <p class="sub">Higher roles come first. People can only manage roles below their own highest role. Give roles to people from their name.</p>
+    <ul id="roleList" class="plain-list"></ul>
+  </section>
   <section class="dlg-sec">
     <h3>Banned from this server</h3>
     <ul id="srvBans" class="plain-list"></ul>
@@ -218,8 +258,12 @@
     <h2 id="chanDlgTitle">Channel settings</h2>
     <label for="chanName">Name</label>
     <input id="chanName" maxlength="24" autocomplete="off" spellcheck="false">
+    <label for="chanCat">Category</label>
+    <select id="chanCat"></select>
     <div id="chanMore">
-      <label class="check"><input type="checkbox" id="chanReadonly"> Announcements: only mods can post</label>
+      <label class="check"><input type="checkbox" id="chanReadonly"> Announcements: only staff can post</label>
+      <label class="check"><input type="checkbox" id="chanPrivate"> Private: only these roles can see it</label>
+      <div id="chanRoles" class="chip-list"></div>
       <label for="chanSlow">Slow mode</label>
       <select id="chanSlow">
         <option value="0">Off</option>
@@ -238,6 +282,114 @@
     <div class="dlg-actions">
       <button type="button" class="btn ghost" data-close>Close</button>
       <button class="btn" id="chanOk">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Edit a role -->
+<dialog id="roleDlg">
+  <form id="roleForm">
+    <h2>Edit role</h2>
+    <label for="roleName">Name</label>
+    <input id="roleName" maxlength="20" autocomplete="off">
+    <label>Colour</label>
+    <div id="roleColors" class="pick-grid colors"></div>
+    <label class="check"><input type="checkbox" id="roleHoist"> Show these people in their own group in the member list</label>
+    <label>Permissions</label>
+    <div class="perm-list">
+      <label class="check"><input type="checkbox" data-perm="1"> Manage channels and categories</label>
+      <label class="check"><input type="checkbox" data-perm="2"> Manage messages (delete others' messages, pin)</label>
+      <label class="check"><input type="checkbox" data-perm="4"> Manage members (mute, kick, ban)</label>
+      <label class="check"><input type="checkbox" data-perm="8"> Manage roles</label>
+      <label class="check"><input type="checkbox" data-perm="16"> Lock the server</label>
+    </div>
+    <div class="dlg-actions">
+      <button type="button" id="roleDel" class="btn danger left">Delete role</button>
+      <button type="button" class="btn ghost" data-close>Cancel</button>
+      <button class="btn">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Category -->
+<dialog id="catDlg">
+  <form id="catForm">
+    <h2 id="catTitle">New category</h2>
+    <label for="catName">Name</label>
+    <input id="catName" maxlength="24" autocomplete="off">
+    <div class="row-btns" id="catMore">
+      <button type="button" id="catUp" class="btn ghost">Move up</button>
+      <button type="button" id="catDown" class="btn ghost">Move down</button>
+      <button type="button" id="catDel" class="btn danger">Delete category</button>
+    </div>
+    <div class="dlg-actions">
+      <button type="button" class="btn ghost" data-close>Cancel</button>
+      <button class="btn">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Pinned messages / search results -->
+<dialog id="listDlg" class="wide">
+  <div class="mod-head">
+    <h2 id="listTitle">Pinned messages</h2>
+    <button type="button" class="btn ghost" data-close>Close</button>
+  </div>
+  <form id="searchForm" class="inline-form" hidden>
+    <input id="searchInput" placeholder="Search messages in this server" autocomplete="off">
+    <button class="btn">Search</button>
+  </form>
+  <div id="listBody" class="msg-list"></div>
+</dialog>
+
+<!-- Leaderboards -->
+<dialog id="lbDlg" class="wide">
+  <div class="mod-head">
+    <h2>Leaderboards</h2>
+    <button type="button" class="btn ghost" data-close>Close</button>
+  </div>
+  <p class="sub">The best scores of people in this server. Scores come from the games' saves on each person's device when they open chat.</p>
+  <div class="tabs" id="lbTabs"></div>
+  <ol id="lbList" class="lb-list"></ol>
+</dialog>
+
+<!-- Poll -->
+<dialog id="pollDlg">
+  <form id="pollForm">
+    <h2>Make a poll</h2>
+    <label for="pollQ">Question</label>
+    <input id="pollQ" maxlength="120" autocomplete="off">
+    <label>Options</label>
+    <div id="pollOpts"></div>
+    <button type="button" id="pollAdd" class="link small">+ Add an option</button>
+    <p class="err" id="pollErr"></p>
+    <div class="dlg-actions">
+      <button type="button" class="btn ghost" data-close>Cancel</button>
+      <button class="btn">Post poll</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Share a game invite -->
+<dialog id="shareDlg">
+  <h2 id="shareTitle">Invite people to play</h2>
+  <p class="sub">Pick where to send the invite. They'll get a card with a Join button.</p>
+  <div id="shareList" class="share-list"></div>
+  <div class="dlg-actions"><button type="button" class="btn ghost" data-close>Cancel</button></div>
+</dialog>
+
+<!-- New group DM -->
+<dialog id="groupDlg">
+  <form id="groupForm">
+    <h2>New group DM</h2>
+    <label for="groupName">Name <span class="sub">(optional)</span></label>
+    <input id="groupName" maxlength="30" autocomplete="off">
+    <label>Friends to add (up to 9)</label>
+    <div id="groupPick" class="chip-list"></div>
+    <p class="err" id="groupErr"></p>
+    <div class="dlg-actions">
+      <button type="button" class="btn ghost" data-close>Cancel</button>
+      <button class="btn">Create</button>
     </div>
   </form>
 </dialog>
@@ -292,7 +444,8 @@
 </dialog>
 
 <script src="js/stickers.js?v=1"></script>
-<script src="js/chat.js?v=3"></script>
+<script src="js/format.js?v=1"></script>
+<script src="js/chat.js?v=4"></script>
 <script src="../site.js" async></script>
 </body>
 </html>

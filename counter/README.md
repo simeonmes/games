@@ -39,25 +39,48 @@ The Action redeploys by itself whenever `counter/` changes on `main`.
 
 **How it works for players**
 
-- On their first visit, people pick a nickname, a picture (emoji) and a colour. Their browser
-  keeps a secret **recovery code** (Profile → Recovery code). That code *is* their account:
-  it moves their profile, servers and DMs to another device. There are no passwords or emails.
+- On their first visit, people pick a nickname, a picture (emoji) and a colour, and can add an
+  "about me" line and a status (online, away, do not disturb). Their browser keeps a secret
+  **recovery code** (Profile → Recovery code). That code *is* their account: it moves their
+  profile, servers, friends and DMs to another device. There are no passwords or emails.
 - Anyone can **create a server** (up to 3 each) and share its **6-character code**. Joining is
   just typing the code. A server holds up to 100 members, and a person can be in 10 servers.
-- Servers have **text channels** (up to 15), and the member list shows who's online.
-  Messages support replies, reactions, editing, deleting your own, @mentions, stickers and
-  images. Unread channels are bold and mentions get a red count.
-- **DMs** work only between people who share a server, and anyone can block someone (Profile →
-  Blocked people). DMs are text and stickers only; images can only go in servers.
-- Servers nobody uses for 30 days are deleted.
+- Servers have **text channels** (up to 15), optionally grouped into **categories**. Channels
+  can be announcements-only, have slow mode, or be **private** to certain roles.
+- Messages support replies, reactions, editing, deleting your own, @mentions, stickers, images,
+  and formatting: `**bold**`, `*italic*`, `~~strike~~`, `` `code` `` and `||spoilers||`.
+  Staff can **pin** messages (📌 in the header lists them), and 🔍 **searches** a server.
+- **Polls** (📊 button or `/poll Question | A | B`) and **slash commands**: `/roll 2d6`,
+  `/flip`, `/8ball question`, and `/trivia`, where a bot asks a question and the first right
+  answer in chat gets a point. Questions are in `trivia.js`; add more there.
+- **Leaderboards** (🏆): trivia points, plus best scores from Krillion, Moto X3M, Skyward,
+  Idle Miner and the Celeste game. The chat page reads them from the games' own saves in the
+  same browser, so they're as trustworthy as a save file: fine for friends, easy to fake.
+- **Playing status:** `site.js` on each game page holds a small connection open for people with
+  a chat profile, so their servers see "🎮 Playing Krillion". It can be turned off in Profile.
+- **Game invites:** Squint and Krillion rooms have a **Share to chat** button. It opens chat in a
+  new tab and posts an invite card (with a Join button) wherever the player picks.
+- **Friends:** send requests from someone's name (you must share a server). Friends can DM you
+  even without a shared server, and can be added to **group DMs** (up to 10 people, text,
+  stickers and polls; no images).
+- **DMs** work between friends and between people who share a server, and anyone can block
+  someone (Profile → Blocked people). DMs are text, stickers and game invites; no images.
+- **Notifications:** a sound and (if allowed) a browser notification for DMs, group messages
+  and @mentions. "Do not disturb" silences them; any server can be muted from its menu.
+- Servers and group DMs nobody uses for 30 days are deleted.
 
 **Roles inside a server**
 
-- **Owner** (whoever made it): everything below, plus rename it, change its icon, make or
-  remove mods, and delete the server.
-- **Mods**: create, rename, reorder and delete channels; make a channel announcements-only;
-  slow mode; clear a channel; lock the server (nobody new can join); delete messages; mute,
-  kick (out for 10 minutes) and ban from the server, and unban (Server settings).
+- **Owner** (whoever made it): can do everything, including renaming it, changing its icon and
+  deleting the server.
+- **Custom roles** (Server settings → Roles): each has a name, a colour, and any of these
+  permissions: manage channels and categories; manage messages (delete others', pin); manage
+  members (mute, kick, ban, unban); manage roles; lock the server. Roles are ranked: people can
+  only act on people and roles below their own highest role, and can't hand out permissions they
+  don't have. Roles set to "show separately" get their own group in the member list. Give or
+  remove a role by clicking someone's name.
+- Servers made before custom roles had a fixed "Mod" role; it becomes a custom role called
+  "Mod" automatically.
 
 **Site mod tools** (you)
 
