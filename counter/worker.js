@@ -13,7 +13,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { handleChat } from './chat.js';
 
-export { ChatHub, ChatRoom } from './chat.js';
+export { ChatHub, ChatServer, ChatUser } from './chat.js';
 
 const LIVE_TIMEOUT_MS = 75 * 1000; // site.js pings every 30s; two missed pings = gone
 const BOT_UA = /bot|crawl|spider|slurp|headless|lighthouse|preview|facebookexternalhit|curl|wget|python|node-fetch|go-http/i;

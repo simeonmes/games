@@ -2,63 +2,59 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <meta name="theme-color" content="#070a16">
 <title>Chat</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>💬</text></svg>">
-<link rel="stylesheet" href="style.css?v=2">
+<link rel="stylesheet" href="style.css?v=3">
 </head>
 <body>
 <div id="app">
+  <!-- Far left: home (DMs), your servers, add a server -->
+  <nav id="rail" aria-label="Servers">
+    <button id="homeBtn" class="rail-btn" title="Direct messages"><span class="ico">💬</span><span class="pip" hidden></span><span class="count" hidden></span></button>
+    <div class="rail-sep"></div>
+    <div id="srvList"></div>
+    <button id="addSrvBtn" class="rail-btn add" title="Create or join a server"><span class="ico">＋</span></button>
+    <div class="rail-grow"></div>
+    <a id="backBtn" class="rail-btn" href="../index.html" title="Back to all games"><span class="ico">🎮</span></a>
+  </nav>
+
+  <!-- Channels for the open server, or your DM list -->
   <aside id="side">
-    <a class="back" href="../index.html">← All games</a>
-    <h1>CHAT</h1>
-
-    <div class="side-label">Rooms</div>
-    <nav id="rooms" aria-label="Rooms"></nav>
-
-    <div class="side-actions">
-      <button id="newRoom" class="btn">+ New private room</button>
-      <button id="joinRoom" class="btn ghost">Join with code</button>
-    </div>
-
-    <div class="side-foot">
-      <div class="me">
-        <span class="swatch" id="meSwatch"></span>
-        <span id="meName">…</span>
-        <button id="rename" class="link">Change</button>
+    <header id="sideHead">
+      <button id="srvMenuBtn" aria-haspopup="true"><span id="sideTitle">Direct messages</span><span id="sideCaret">▾</span></button>
+    </header>
+    <div id="sideBody">
+      <div id="chanWrap">
+        <div class="side-label"><span>Text channels</span><button id="addChanBtn" class="mini" title="Create a channel" hidden>＋</button></div>
+        <nav id="chanList" aria-label="Channels"></nav>
       </div>
-      <button id="modBtn" class="link small">Mod tools</button>
+      <div id="dmWrap" hidden>
+        <div class="side-label"><span>Direct messages</span></div>
+        <nav id="dmList" aria-label="Direct messages"></nav>
+        <p class="side-hint" id="dmHint">You can message anyone who's in a server with you. Click their name to start.</p>
+      </div>
     </div>
+    <footer id="mePanel">
+      <button id="meBtn" title="Your profile and settings">
+        <span class="av" id="meAv"></span>
+        <span class="me-text"><span id="meName">…</span><span id="meStatus" class="sub">Offline</span></span>
+        <span class="gear">⚙</span>
+      </button>
+      <button id="modBtn" class="link small">Mod tools</button>
+    </footer>
   </aside>
 
   <main id="main">
-    <header id="roomHead">
-      <div class="title">
-        <h2 id="roomTitle">Public chat</h2>
-        <div id="roomSub" class="sub"></div>
-      </div>
+    <header id="head">
+      <button id="drawerBtn" class="icon-btn" title="Servers and channels">☰</button>
+      <h2 id="title"></h2>
+      <span id="headTags"></span>
       <div class="head-actions">
         <span id="status" class="status"></span>
-        <button id="inviteBtn" class="btn ghost" hidden>Copy invite link</button>
-        <div class="menu-wrap">
-          <button id="toolsBtn" class="btn ghost" hidden aria-haspopup="true">Room tools ▾</button>
-          <div id="toolsMenu" class="menu" hidden>
-            <label class="menu-row">Slow mode
-              <select id="slowSel">
-                <option value="0">Off</option>
-                <option value="5">5 seconds</option>
-                <option value="10">10 seconds</option>
-                <option value="30">30 seconds</option>
-                <option value="60">1 minute</option>
-              </select>
-            </label>
-            <button id="lockBtn" class="menu-item">Lock room</button>
-            <button id="clearBtn" class="menu-item">Clear all messages</button>
-            <button id="closeRoomBtn" class="menu-item danger">Delete room</button>
-          </div>
-        </div>
-        <button id="usersBtn" class="btn ghost" title="Who's here">👥 <span id="userCount">0</span></button>
+        <button id="chanToolsBtn" class="btn ghost" hidden>Channel settings</button>
+        <button id="membersBtn" class="btn ghost" title="Members">👥 <span id="memberCount">0</span></button>
       </div>
     </header>
 
@@ -67,12 +63,28 @@
       <div id="bannerActions"></div>
     </div>
 
+    <section id="welcome" hidden>
+      <div class="welcome-card">
+        <h2>Welcome to chat</h2>
+        <p>Chat happens in servers. Make your own and share its code with friends, or join one with a code someone gave you.</p>
+        <div class="welcome-actions">
+          <button class="btn" data-add="create">Create a server</button>
+          <button class="btn ghost" data-add="join">Join with a code</button>
+        </div>
+      </div>
+    </section>
+
     <section id="log" aria-live="polite" aria-label="Messages"></section>
     <button id="newMsgs" hidden>New messages ↓</button>
 
+    <div id="typing" aria-live="polite"></div>
     <div id="notice" role="status" hidden></div>
     <div id="dropZone" hidden><div>Drop an image to send it</div></div>
 
+    <div id="replyBar" hidden>
+      <span id="replyText"></span>
+      <button id="replyX" class="mini" title="Cancel">✕</button>
+    </div>
     <form id="composer" autocomplete="off">
       <div class="menu-wrap">
         <button type="button" id="stickerBtn" class="icon-btn" title="Stickers" aria-haspopup="true">😀</button>
@@ -80,47 +92,91 @@
       </div>
       <button type="button" id="imgBtn" class="icon-btn" title="Send an image (you can also paste or drag one in)">🖼️</button>
       <input type="file" id="imgFile" accept="image/png,image/jpeg,image/gif,image/webp" hidden>
-      <input id="input" maxlength="300" placeholder="Message the public chat" aria-label="Message">
+      <input id="input" maxlength="400" placeholder="Message" aria-label="Message">
       <span id="count"></span>
       <button id="sendBtn" class="btn">Send</button>
     </form>
   </main>
 
-  <aside id="people" aria-label="Who's here">
-    <h3>Here now <span id="peopleCount"></span></h3>
-    <ul id="userList"></ul>
+  <aside id="people" aria-label="Members">
+    <div id="memberList"></div>
   </aside>
+  <div id="scrim"></div>
 </div>
 
 <div id="userMenu" class="menu floating" hidden></div>
+<div id="srvMenu" class="menu floating" hidden></div>
+<div id="reactMenu" class="menu floating react-pick" hidden></div>
 <div id="lightbox" hidden>
   <img id="lightImg" alt="">
   <button id="lightClose" class="btn ghost" aria-label="Close">Close ✕</button>
 </div>
 <div id="toast" hidden></div>
 
-<dialog id="nameDlg">
-  <form method="dialog" id="nameForm">
-    <h2 id="nameTitle">Welcome to chat</h2>
+<!-- Profile -->
+<dialog id="profileDlg">
+  <form id="profileForm">
+    <h2 id="profileTitle">Make your profile</h2>
     <ul class="rules" id="rules">
       <li>Be kind. No bullying, hate or threats.</li>
       <li>No links, and don't share personal info like your address, phone, school or socials.</li>
-      <li>A filter blocks bad words. Mods can see every room, including private ones, and can mute, kick or ban.</li>
+      <li>A filter blocks bad words. Site mods can see every server and can mute, kick or ban.</li>
     </ul>
-    <label for="nameInput">Pick a nickname</label>
+    <div class="profile-preview"><span class="av big" id="pvAv"></span><span id="pvName"></span></div>
+    <label for="nameInput">Nickname</label>
     <input id="nameInput" maxlength="20" autocomplete="off" spellcheck="false">
-    <p class="err" id="nameErr"></p>
+    <label>Picture</label>
+    <div id="avatarGrid" class="pick-grid"></div>
+    <label>Colour</label>
+    <div id="colorGrid" class="pick-grid colors"></div>
+    <p class="err" id="profileErr"></p>
     <div class="dlg-actions">
-      <button type="button" id="nameCancel" class="btn ghost" hidden>Cancel</button>
-      <button id="nameOk" class="btn">Start chatting</button>
+      <button type="button" id="profileCancel" class="btn ghost" hidden>Cancel</button>
+      <button id="profileOk" class="btn">Save</button>
     </div>
   </form>
+  <div id="accountSec" hidden>
+    <section class="dlg-sec">
+      <h3>Recovery code</h3>
+      <p class="sub">This code <b>is</b> your account. Write it down to use your profile, servers and DMs on another device. Anyone who has it can chat as you, so keep it secret.</p>
+      <div class="recovery"><code id="recCode">••••</code><button type="button" id="recShow" class="btn ghost">Show</button><button type="button" id="recCopy" class="btn ghost">Copy</button></div>
+    </section>
+    <section class="dlg-sec">
+      <h3>Use a different account</h3>
+      <form id="loginForm" class="inline-form">
+        <input id="loginCode" placeholder="Paste a recovery code" autocomplete="off" spellcheck="false">
+        <button class="btn ghost">Log in</button>
+      </form>
+      <p class="err" id="loginErr"></p>
+    </section>
+    <section class="dlg-sec">
+      <h3>Blocked people</h3>
+      <ul id="blockedList" class="plain-list"></ul>
+    </section>
+  </div>
 </dialog>
 
-<dialog id="joinDlg">
-  <form method="dialog" id="joinForm">
-    <h2>Join a private room</h2>
-    <label for="codeInput">Room code</label>
+<!-- Create or join a server -->
+<dialog id="addDlg">
+  <div class="tabs">
+    <button type="button" class="tab on" data-tab="create">Create</button>
+    <button type="button" class="tab" data-tab="join">Join</button>
+  </div>
+  <form id="createForm" data-pane="create">
+    <h2>Create a server</h2>
+    <label for="srvName">Server name</label>
+    <input id="srvName" maxlength="30" autocomplete="off">
+    <label>Icon</label>
+    <div id="iconGrid" class="pick-grid"></div>
+    <p class="err" id="createErr"></p>
+    <div class="dlg-actions">
+      <button type="button" class="btn ghost" data-close>Cancel</button>
+      <button class="btn" id="createOk">Create</button>
+    </div>
+  </form>
+  <form id="joinForm" data-pane="join" hidden>
+    <h2>Join a server</h2>
+    <label for="codeInput">Server code</label>
     <input id="codeInput" class="code" maxlength="8" autocomplete="off" spellcheck="false" placeholder="K7QX2M">
     <p class="err" id="joinErr"></p>
     <div class="dlg-actions">
@@ -130,6 +186,63 @@
   </form>
 </dialog>
 
+<!-- Server settings -->
+<dialog id="srvDlg">
+  <form id="srvForm">
+    <h2>Server settings</h2>
+    <div id="srvOwnerSec">
+      <label for="srvEditName">Name</label>
+      <input id="srvEditName" maxlength="30" autocomplete="off">
+      <label>Icon</label>
+      <div id="srvIconGrid" class="pick-grid"></div>
+    </div>
+    <label class="check"><input type="checkbox" id="srvLocked"> Locked: nobody new can join, even with the code</label>
+    <div class="dlg-actions">
+      <button type="button" class="btn ghost" data-close>Close</button>
+      <button class="btn">Save</button>
+    </div>
+  </form>
+  <section class="dlg-sec">
+    <h3>Banned from this server</h3>
+    <ul id="srvBans" class="plain-list"></ul>
+  </section>
+  <section class="dlg-sec" id="srvDangerSec">
+    <h3>Danger zone</h3>
+    <button type="button" id="srvDelete" class="btn danger">Delete server</button>
+  </section>
+</dialog>
+
+<!-- Channel settings -->
+<dialog id="chanDlg">
+  <form id="chanForm">
+    <h2 id="chanDlgTitle">Channel settings</h2>
+    <label for="chanName">Name</label>
+    <input id="chanName" maxlength="24" autocomplete="off" spellcheck="false">
+    <div id="chanMore">
+      <label class="check"><input type="checkbox" id="chanReadonly"> Announcements: only mods can post</label>
+      <label for="chanSlow">Slow mode</label>
+      <select id="chanSlow">
+        <option value="0">Off</option>
+        <option value="5">5 seconds</option>
+        <option value="10">10 seconds</option>
+        <option value="30">30 seconds</option>
+        <option value="60">1 minute</option>
+      </select>
+      <div class="row-btns">
+        <button type="button" id="chanUp" class="btn ghost">Move up</button>
+        <button type="button" id="chanDown" class="btn ghost">Move down</button>
+        <button type="button" id="chanClear" class="btn ghost">Clear messages</button>
+        <button type="button" id="chanDel" class="btn danger">Delete channel</button>
+      </div>
+    </div>
+    <div class="dlg-actions">
+      <button type="button" class="btn ghost" data-close>Close</button>
+      <button class="btn" id="chanOk">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Site mod tools -->
 <dialog id="modDlg">
   <div id="modLogin">
     <h2>Mod tools</h2>
@@ -153,29 +266,22 @@
     </div>
     <section class="mod-sec">
       <div class="mod-row">
-        <div><b>Chat is <span id="modState">on</span></b><div class="sub">Turning it off disconnects everyone in every room.</div></div>
+        <div><b>Chat is <span id="modState">on</span></b><div class="sub">Turning it off disconnects everyone in every server.</div></div>
         <button id="modToggle" class="btn"></button>
       </div>
       <div class="mod-row">
         <div><b>Images are <span id="modImgState">on</span></b><div class="sub">Turning them off stops new uploads. Images already posted stay until deleted.</div></div>
         <button id="modImgToggle" class="btn ghost"></button>
       </div>
-      <div class="mod-row">
-        <div><b>Public room</b></div>
-        <div>
-          <button class="btn ghost" data-open="public">Open</button>
-          <button class="btn ghost" data-clear="public">Clear messages</button>
-        </div>
-      </div>
     </section>
     <section class="mod-sec">
       <h3>Reported messages <span id="modReportCount" class="sub"></span></h3>
-      <div class="sub" style="margin-bottom:8px">Messages are removed automatically once 3 different people report them.</div>
-      <table class="mod-table"><thead><tr><th>From</th><th>Message</th><th>Room</th><th>Reports</th><th></th></tr></thead><tbody id="modReports"></tbody></table>
+      <div class="sub" style="margin-bottom:8px">Server messages are removed automatically once 3 different people report them. DMs can't be opened; you see only the reported message.</div>
+      <table class="mod-table"><thead><tr><th>From</th><th>Message</th><th>Where</th><th>Reports</th><th></th></tr></thead><tbody id="modReports"></tbody></table>
     </section>
     <section class="mod-sec">
-      <h3>Private rooms <span id="modRoomCount" class="sub"></span></h3>
-      <table class="mod-table"><thead><tr><th>Code</th><th>Here now</th><th>Last active</th><th></th></tr></thead><tbody id="modRooms"></tbody></table>
+      <h3>Servers <span id="modSrvCount" class="sub"></span></h3>
+      <table class="mod-table"><thead><tr><th>Name</th><th>Code</th><th>Members</th><th>Online</th><th>Last active</th><th></th></tr></thead><tbody id="modServers"></tbody></table>
     </section>
     <section class="mod-sec">
       <h3>Bans <span id="modBanCount" class="sub"></span></h3>
@@ -186,7 +292,7 @@
 </dialog>
 
 <script src="js/stickers.js?v=1"></script>
-<script src="js/chat.js?v=2"></script>
+<script src="js/chat.js?v=3"></script>
 <script src="../site.js" async></script>
 </body>
 </html>

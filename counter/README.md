@@ -4,13 +4,15 @@ One free Cloudflare Worker runs two things for simeonmes.github.io/games:
 
 - **View counter.** Counts views (including visitors with ad blockers) and how many people
   have the site open right now. Results: https://simeonmes.github.io/games/views/
-- **Chat.** The public chat room and private rooms on https://simeonmes.github.io/games/chat/
+- **Chat.** Discord-style servers (joined with a 6-character code), channels and DMs on
+  https://simeonmes.github.io/games/chat/
 
 Files:
 
 - `worker.js`: the Worker. Handles the view counter and passes `/chat/…` to `chat.js`.
-- `chat.js`: the chat server. `ChatHub` keeps the room list, bans and the on/off switch;
-  each `ChatRoom` keeps one room's last 100 messages and its live connections.
+- `chat.js`: the chat server. `ChatHub` keeps the server list, site-wide bans, reports and the
+  on/off switches. Each `ChatServer` holds one server: channels, messages, reactions, members,
+  roles and server bans. Each `ChatUser` holds one person: profile, server list, DMs, blocks.
 - `filter.js`: the word and link filter. It runs on the server, so it can't be skipped.
 - `../site.js`: on every page; counts the view and holds a connection open while the page is open.
 - `../views/`: shows the view numbers. `../chat/`: the chat page.
@@ -35,47 +37,70 @@ The Action redeploys by itself whenever `counter/` changes on `main`.
 
 ## Running the chat
 
-- **Mod tools:** on the chat page, click **Mod tools** (bottom left) and enter `CHAT_ADMIN_KEY`.
+**How it works for players**
+
+- On their first visit, people pick a nickname, a picture (emoji) and a colour. Their browser
+  keeps a secret **recovery code** (Profile → Recovery code). That code *is* their account:
+  it moves their profile, servers and DMs to another device. There are no passwords or emails.
+- Anyone can **create a server** (up to 3 each) and share its **6-character code**. Joining is
+  just typing the code. A server holds up to 100 members, and a person can be in 10 servers.
+- Servers have **text channels** (up to 15), and the member list shows who's online.
+  Messages support replies, reactions, editing, deleting your own, @mentions, stickers and
+  images. Unread channels are bold and mentions get a red count.
+- **DMs** work only between people who share a server, and anyone can block someone (Profile →
+  Blocked people). DMs are text and stickers only; images can only go in servers.
+- Servers nobody uses for 30 days are deleted.
+
+**Roles inside a server**
+
+- **Owner** (whoever made it): everything below, plus rename it, change its icon, make or
+  remove mods, and delete the server.
+- **Mods**: create, rename, reorder and delete channels; make a channel announcements-only;
+  slow mode; clear a channel; lock the server (nobody new can join); delete messages; mute,
+  kick (out for 10 minutes) and ban from the server, and unban (Server settings).
+
+**Site mod tools** (you)
+
+- On the chat page, click **Mod tools** (bottom left) and enter `CHAT_ADMIN_KEY`.
   The key is kept only until you close the tab. With it you can:
-  - turn the whole chat off and on,
-  - see every private room, open it, clear it or delete it,
-  - in any room: delete messages, mute, kick, and ban (click a name or a message's ⋯ button),
+  - turn the whole chat off and on, and turn images off for everyone,
+  - see every server, open it without joining (you show up as SITE MOD), clear it or delete it,
+  - in any server, do everything an owner can, plus ban people from all of chat,
+  - handle reports: delete the message, ban the sender, or dismiss it. Reported DMs show only
+    the reported message; DMs can't be opened otherwise.
   - unban people.
 - **Ban this device** bans one browser. **Ban whole network** bans everyone on that Wi-Fi,
   which for a school means the whole school, so use it only if a device ban didn't stop someone.
-- **Room owners** (whoever made a private room) can delete messages, mute, kick, lock the room,
-  turn on slow mode, clear it or delete it. They can't ban.
-- **Automatic rules:** the filter blocks swearing, slurs and links; one message every 1.5 s;
-  300 characters max; sending the same thing 3 times in a row is blocked; more than 8 messages
-  in 15 s mutes you for 2 minutes. Empty private rooms delete themselves after 24 hours.
-- **Images:** anyone can send JPG, PNG, GIF or WebP images in any room, and they show up
-  instantly. Use the 🖼️ button, paste a screenshot, or drag a file onto the chat. Photos are
-  shrunk to 1280px in the browser first. GIFs are sent as-is and must be under 1 MB. One image
-  every 15 s per person, and each room keeps its last 30 images. Images are stored in the
-  room's Durable Object and deleted along with their message.
-- **Reports:** anyone can report a message (⚑ Report on hover). Reports show up in Mod tools
-  with a thumbnail for images. Once 3 different people report the same message, it's removed
-  automatically. In Mod tools you can turn images off for everyone; that stops new uploads.
+- **Automatic rules:** the filter blocks swearing, slurs and links (in names, server names,
+  channel names, messages, edits and DMs); one message every 1.2 s; 400 characters max;
+  sending the same thing 3 times in a row is blocked; more than 8 messages in 15 s mutes you
+  for 2 minutes. Messages reported by 3 different people are removed automatically.
+- **Images:** JPG, PNG, GIF or WebP in server channels. Photos are shrunk to 1280px in the
+  browser first; GIFs must be under 1 MB. One image every 15 s per person, and each server
+  keeps its last 60 images.
 - **If you ever see an image of a child being sexually abused:** don't just delete it. Report
   it to the NCMEC CyberTipline (https://report.cybertip.org/), which US law expects from anyone
   hosting user uploads, and then delete it. Don't download or forward it.
 - **Stickers** are in `chat/js/stickers.js`. The server only accepts ids listed in `STICKERS`
-  in `chat.js`, so add new ones to both.
+  in `chat.js`, so add new ones to both. The same goes for `EMOJI` (pictures and server icons).
 - Changing `CHAT_ADMIN_KEY` is fine; just enter the new one in Mod tools.
 
 ## Testing locally
 
 ```
-npx wrangler dev --port 8787 --var "ALLOWED_ORIGINS:http://127.0.0.1:8080" --var CHAT_ADMIN_KEY:test-admin-key-123
+npx wrangler dev --port 8787 --persist-to /tmp/chat-test --var "ALLOWED_ORIGINS:http://127.0.0.1:8080" --var CHAT_ADMIN_KEY:test-admin-key-123
 python3 -m http.server 8080          # from the games folder
 ```
 
 Then open http://127.0.0.1:8080/chat/?server=127.0.0.1:8787 (the `server` setting only works
-on localhost). `chat/tools/` has automated tests for both the server and the page.
+on localhost). `chat/tools/` has automated tests: `server-test.mjs` (needs the `ws` package)
+and `browser-test.cjs` (needs Playwright; it serves the page itself, so no http.server needed).
 
 ## Limits
 
 The free Cloudflare plan allows 100,000 requests a day, shared by the counter and the chat.
 Each page view is about 2 requests, and each image someone loads is 1 (browsers cache them
-after that). Chat messages count much less than page views, because
+after that). Opening the chat page costs a few requests for each server you're in, because the
+page keeps one connection to your profile and one to each of your servers (that's how unread
+badges and online dots stay live). Chat messages count much less than page views, because
 messages over an open connection are billed at a fraction of a request. Days are in UTC.

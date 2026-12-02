@@ -19,9 +19,20 @@ name = "CHAT_HUB"
 class_name = "ChatHub"
 
 [[durable_objects.bindings]]
-name = "CHAT_ROOM"
-class_name = "ChatRoom"
+name = "CHAT_SERVER"
+class_name = "ChatServer"
+
+[[durable_objects.bindings]]
+name = "CHAT_USER"
+class_name = "ChatUser"
 
 [[migrations]]
 tag = "v2"
 new_sqlite_classes = ["ChatHub", "ChatRoom"]
+
+# Discord-style chat: servers and per-person profiles replace the old rooms.
+# Deleting ChatRoom removes the old public room and private rooms with their messages.
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["ChatServer", "ChatUser"]
+deleted_classes = ["ChatRoom"]
