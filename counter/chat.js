@@ -13,7 +13,7 @@
 //   POST /chat/create   {"uid", "name", "icon"}            Makes a server → {"code": …}
 //   POST /chat/img?code=…&ch=…&uid=…   (image bytes)       Posts an image to a channel
 //   GET  /chat/img/CODE/ID                                 An image
-//   POST /chat/admin    {"key", "action", …}               Mod panel (needs CHAT_ADMIN_KEY)
+//   POST /chat/admin    {"key", "action", …}               Mod panel (needs CHAT_ADMIN_KEY; CHAT_SPOKES_KEY only lists servers)
 //
 // ChatHub (one object): the list of servers, site-wide bans, reports, the on/off switches.
 // ChatServer (one per server or group DM): channels, messages, members, roles, everything inside.
@@ -89,6 +89,13 @@ const MOD_PERMS = P.CHANNELS | P.MESSAGES | P.MEMBERS | P.SERVER;
 async function hash(s, bytes) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(SALT + s));
   return [...new Uint8Array(buf)].slice(0, bytes).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+// Which site key this is: 'admin' (site mod), 'spokes' (Spokesperson) or null.
+async function keyRole(key, env) {
+  if (await sameKey(key, env.CHAT_ADMIN_KEY)) return 'admin';
+  if (await sameKey(key, env.CHAT_SPOKES_KEY)) return 'spokes';
+  return null;
 }
 
 async function sameKey(given, real) {
@@ -261,9 +268,14 @@ export async function handleChat(req, env, url, cors, originOk) {
     const pid = await pidOf(url.searchParams.get('uid'));
     if (!pid || (kind === 'srv' && !CODE_RE.test(code)) || (kind === 'play' && !GAMES.has(url.searchParams.get('game')))) return refuse('bad');
 
-    let admin = false;
+    // The same key box takes the site mod key or the Spokesperson key.
+    let admin = false, spokes = false;
     const key = url.searchParams.get('admin');
-    if (key && kind !== 'play') admin = await hub.adminTry(ip, await sameKey(key, env.CHAT_ADMIN_KEY));
+    if (key && kind !== 'play') {
+      const who = await keyRole(key, env);
+      if (await hub.adminTry(ip, !!who)) { admin = who === 'admin'; spokes = who === 'spokes'; }
+    }
+    // Spokespeople don't skip the site switch or site bans; only site mods do.
     const gate = await hub.gate(ip, pid, kind === 'srv' ? code : null, admin);
     if (!gate.ok) return refuse(gate.reason);
 
@@ -272,7 +284,7 @@ export async function handleChat(req, env, url, cors, originOk) {
     const headers = new Headers(req.headers);
     headers.set('X-Chat-Pid', pid);
     headers.set('X-Chat-Ip', ip);
-    headers.set('X-Chat-Admin', admin ? '1' : '0');
+    headers.set('X-Chat-Admin', admin ? '1' : spokes ? 'spokes' : '0');
     headers.set('X-Chat-Images', admin || gate.images ? '1' : '0');
     if (kind === 'play') headers.set('X-Chat-Play', url.searchParams.get('game'));
     if (kind !== 'srv') return userStub(env, pid).fetch(new Request(url.toString(), { headers }));
@@ -333,9 +345,11 @@ export async function handleChat(req, env, url, cors, originOk) {
   }
 
   if (url.pathname === '/chat/admin') {
-    if (!env.CHAT_ADMIN_KEY) return json({ error: 'nokey' }, 403);
-    const ok = await hub.adminTry(ip, await sameKey(String(body.key || ''), env.CHAT_ADMIN_KEY));
-    if (!ok) return json({ error: 'key' }, 403);
+    if (!env.CHAT_ADMIN_KEY && !env.CHAT_SPOKES_KEY) return json({ error: 'nokey' }, 403);
+    const who = await keyRole(String(body.key || ''), env);
+    if (!(await hub.adminTry(ip, !!who))) return json({ error: 'key' }, 403);
+    // A Spokesperson only gets the list of servers, whatever action they ask for.
+    if (who === 'spokes') return json(await hub.spokesList());
     return json(await hub.admin(String(body.action || 'status'), body));
   }
 
@@ -475,6 +489,14 @@ export class ChatHub extends Base {
       servers: this.rows("SELECT code, name, created, active, members, online, kind FROM servers WHERE kind = 'server' ORDER BY online DESC, active DESC"),
       groups: this.rows("SELECT COUNT(*) AS n FROM servers WHERE kind = 'group'")[0].n,
       bans: this.rows('SELECT target, kind, name, created FROM bans ORDER BY created DESC LIMIT 300')
+    };
+  }
+
+  // What a Spokesperson sees in Mod tools: just the servers, so they can open one.
+  spokesList() {
+    return {
+      spokes: true,
+      servers: this.rows("SELECT code, name, active, members, online FROM servers WHERE kind = 'server' ORDER BY online DESC, active DESC")
     };
   }
 
@@ -851,7 +873,7 @@ export class ChatServer extends Base {
 
   // Stores a message, keeps only the newest ones (but never pinned ones), and sends it out.
   post(a, ch, kind, body, reply, now) {
-    const role = a.role === 'owner' || a.role === 'admin' || a.role === 'bot' ? a.role : '';
+    const role = a.role === 'owner' || a.role === 'admin' || a.role === 'bot' || a.role === 'spokes' ? a.role : '';
     const row = this.rows(
       'INSERT INTO msgs (ch, pid, ip, name, color, avatar, role, kind, body, reply, edited, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?) RETURNING *',
       ch, a.pid, a.ip || null, a.name, a.color, a.avatar || null, role, kind, body, reply || null, now
@@ -927,6 +949,10 @@ export class ChatServer extends Base {
     const pid = req.headers.get('X-Chat-Pid');
     const ip = req.headers.get('X-Chat-Ip');
     const admin = req.headers.get('X-Chat-Admin') === '1';
+    // A Spokesperson can come into any server without joining it, and talk there. Nothing else:
+    // they still obey server bans, kicks, mutes, slow mode and read-only channels, can't see
+    // private channels, and can't get into group DMs.
+    const spokes = req.headers.get('X-Chat-Admin') === 'spokes';
     let prof;
     try { prof = JSON.parse(decodeURIComponent(req.headers.get('X-Chat-Profile'))); } catch (e) { return refuseIn(this.ctx, 'bad'); }
     const code = url.searchParams.get('code');
@@ -938,7 +964,8 @@ export class ChatServer extends Base {
       if (this.blockedUntil(pid, 'ban')) return refuseIn(this.ctx, 'sbanned');
       const kicked = this.blockedUntil(pid, 'kick');
       if (kicked) return refuseIn(this.ctx, 'kicked', { until: kicked });
-      if (!member) {
+      if (!member && spokes && this.isGroup()) return refuseIn(this.ctx, 'notmember');
+      if (!member && !spokes) {
         if (url.searchParams.get('join') !== '1' || this.isGroup()) return refuseIn(this.ctx, 'notmember');
         if (this.get('locked') === '1') return refuseIn(this.ctx, 'locked');
         if (this.memberCount() >= MAX_MEMBERS) return refuseIn(this.ctx, 'full');
@@ -962,7 +989,7 @@ export class ChatServer extends Base {
 
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server);
-    const role = admin ? 'admin' : member.role;
+    const role = admin ? 'admin' : member ? member.role : 'spokes';
     const me = { pid, name: prof.name, color: prof.color, avatar: prof.avatar, role };
     const a = { ...me, ip, member: !!member, last: 0 };
     server.serializeAttachment(a);
@@ -1508,7 +1535,7 @@ export class ChatServer extends Base {
   say(ws, a, m) {
     const now = Date.now();
     const notice = (key, extra) => this.send(ws, { t: 'notice', key, ...extra });
-    if (!a.member && a.role !== 'admin') return;
+    if (!a.member && a.role !== 'admin' && a.role !== 'spokes') return;
     const ch = this.channel(+m.ch);
     if (!ch || !this.canSee(a, ch)) return;
     const staff = this.staff(a);

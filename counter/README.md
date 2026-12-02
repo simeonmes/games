@@ -29,6 +29,8 @@ Files:
    - `CLOUDFLARE_ACCOUNT_ID`: the Account ID
    - `CHAT_ADMIN_KEY`: a long password you make up. It unlocks **Mod tools** on the chat page.
      Use something nobody could guess (20+ characters).
+   - `CHAT_SPOKES_KEY`: a different long password, for a **Spokesperson** (see below). The
+     deploy stops if it's missing.
 4. Go to **Actions → Deploy server (views + chat) → Run workflow**. When it finishes, the log
    shows the address, like `https://games-live.<something>.workers.dev`.
 5. In `site.js`, `views/index.html` and `chat/js/chat.js`, replace `YOUR-SUBDOMAIN` with `<something>`.
@@ -107,6 +109,16 @@ The Action redeploys by itself whenever `counter/` changes on `main`.
 - **Stickers** are in `chat/js/stickers.js`. The server only accepts ids listed in `STICKERS`
   in `chat.js`, so add new ones to both. The same goes for `EMOJI` (pictures and server icons).
 - Changing `CHAT_ADMIN_KEY` is fine; just enter the new one in Mod tools.
+
+**Spokesperson** (someone you trust to make announcements)
+
+- Give them `CHAT_SPOKES_KEY`. They enter it in **Mod tools** the same way.
+- They get a list of every server and can open any of them without joining or an invite,
+  even locked ones, and send messages there. Their messages carry a SPOKESPERSON badge.
+- That's all. They can't moderate, react, vote, see private channels, open group DMs or use
+  the rest of Mod tools. Server bans, kicks, mutes, slow mode, read-only channels, the filter
+  and site bans all still apply to them, and server owners and mods can kick or mute them.
+- To take it away, change `CHAT_SPOKES_KEY` and redeploy.
 
 ## Testing locally
 

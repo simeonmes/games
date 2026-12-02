@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#070a16">
 <title>Chat</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>💬</text></svg>">
-<link rel="stylesheet" href="style.css?v=4">
+<link rel="stylesheet" href="style.css?v=5">
 </head>
 <body>
 <div id="app">
@@ -399,7 +399,7 @@
   <div id="modLogin">
     <h2>Mod tools</h2>
     <form id="modForm">
-      <label for="modKey">Admin key</label>
+      <label for="modKey">Admin or Spokesperson key</label>
       <input id="modKey" type="password" autocomplete="current-password">
       <p class="err" id="modErr"></p>
       <div class="dlg-actions">
@@ -410,13 +410,13 @@
   </div>
   <div id="modPanel" hidden>
     <div class="mod-head">
-      <h2>Mod tools</h2>
+      <h2 id="modTitle">Mod tools</h2>
       <div>
         <button id="modRefresh" class="btn ghost">Refresh</button>
         <button type="button" class="btn ghost" data-close>Close</button>
       </div>
     </div>
-    <section class="mod-sec">
+    <section class="mod-sec" id="modSiteSec">
       <div class="mod-row">
         <div><b>Chat is <span id="modState">on</span></b><div class="sub">Turning it off disconnects everyone in every server.</div></div>
         <button id="modToggle" class="btn"></button>
@@ -426,26 +426,27 @@
         <button id="modImgToggle" class="btn ghost"></button>
       </div>
     </section>
-    <section class="mod-sec">
+    <section class="mod-sec" id="modReportSec">
       <h3>Reported messages <span id="modReportCount" class="sub"></span></h3>
       <div class="sub" style="margin-bottom:8px">Server messages are removed automatically once 3 different people report them. DMs can't be opened; you see only the reported message.</div>
       <table class="mod-table"><thead><tr><th>From</th><th>Message</th><th>Where</th><th>Reports</th><th></th></tr></thead><tbody id="modReports"></tbody></table>
     </section>
     <section class="mod-sec">
       <h3>Servers <span id="modSrvCount" class="sub"></span></h3>
+      <div class="sub" id="modSrvHint" hidden style="margin-bottom:8px">Open any server to post in it as a Spokesperson. You don't join it, and you can only see its public channels.</div>
       <table class="mod-table"><thead><tr><th>Name</th><th>Code</th><th>Members</th><th>Online</th><th>Last active</th><th></th></tr></thead><tbody id="modServers"></tbody></table>
     </section>
-    <section class="mod-sec">
+    <section class="mod-sec" id="modBanSec">
       <h3>Bans <span id="modBanCount" class="sub"></span></h3>
       <table class="mod-table"><thead><tr><th>Name</th><th>Type</th><th>When</th><th></th></tr></thead><tbody id="modBans"></tbody></table>
     </section>
-    <button id="modLock" class="link small">Forget admin key on this device</button>
+    <button id="modLock" class="link small">Forget my key on this device</button>
   </div>
 </dialog>
 
 <script src="js/stickers.js?v=1"></script>
 <script src="js/format.js?v=1"></script>
-<script src="js/chat.js?v=4"></script>
+<script src="js/chat.js?v=5"></script>
 <script src="../site.js" async></script>
 </body>
 </html>

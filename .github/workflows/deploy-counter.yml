@@ -19,5 +19,7 @@ jobs:
           wranglerVersion: '4.151.3'
           secrets: |
             CHAT_ADMIN_KEY
+            CHAT_SPOKES_KEY
         env:
           CHAT_ADMIN_KEY: ${{ secrets.CHAT_ADMIN_KEY }}
+          CHAT_SPOKES_KEY: ${{ secrets.CHAT_SPOKES_KEY }}

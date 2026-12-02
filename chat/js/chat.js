@@ -922,6 +922,7 @@
     if (role === 'bot' || (u && u.role === 'bot')) return el('span', 'badge bot', 'BOT');
     if ((u && u.role === 'admin') || role === 'admin') return el('span', 'badge admin', 'SITE MOD');
     if ((u && u.role === 'owner') || role === 'owner') return el('span', 'badge owner', isGroup(srv) ? 'GROUP OWNER' : 'OWNER');
+    if ((u && u.role === 'spokes') || role === 'spokes') return el('span', 'badge spokes', 'SPOKESPERSON');
     const t = topRole(srv, u);
     if (!t) return null;
     const b = el('span', 'badge role', t.name);
@@ -950,7 +951,7 @@
       const srv = S.servers.get(code);
       if (!srv || isGroup(srv)) continue;
       const b = el('button', 'rail-btn' + (isView(srv) ? ' on' : '') + (S.mutedSrv.has(code) ? ' muted' : ''));
-      b.title = srv.name + (srv.viewOnly ? ' (viewing as site mod)' : '') + (S.mutedSrv.has(code) ? ' (muted)' : '');
+      b.title = srv.name + (srv.viewOnly ? (myRole(srv) === 'spokes' ? ' (visiting as Spokesperson)' : ' (viewing as site mod)') : '') + (S.mutedSrv.has(code) ? ' (muted)' : '');
       b.append(el('span', 'ico', srv.icon || (srv.name || '?')[0].toUpperCase()));
       const pip = el('span', 'pip');
       pip.hidden = !srvUnread(srv);
@@ -1092,7 +1093,7 @@
         title.textContent = srv.name;
       }
       if (srv.info && srv.info.locked) tags.append(el('span', 'tag', 'Locked'));
-      if (srv.viewOnly) tags.append(el('span', 'tag', 'Viewing as site mod'));
+      if (srv.viewOnly) tags.append(el('span', 'tag', myRole(srv) === 'spokes' ? 'Visiting as Spokesperson' : 'Viewing as site mod'));
     } else if (S.view.dm) {
       const c = S.dms.get(S.view.dm);
       title.textContent = c ? '@ ' + c.name : 'Direct message';
@@ -1842,7 +1843,7 @@
     const connected = srv ? !!(srv.ready && srv.ws && srv.ws.readyState === 1) : !!(S.user.ready && S.user.ws);
     const muted = srv ? srv.muted : S.dmMuted;
     $('imgBtn').hidden = !(srv && srv.images);
-    $('pollBtn').hidden = !srv;
+    $('pollBtn').hidden = !srv || myRole(srv) === 'spokes';
     for (const id of ['imgBtn', 'pollBtn']) $(id).disabled = !connected || muted > now;
     $('imgBtn').disabled = $('imgBtn').disabled || S.uploading;
     $('imgBtn').classList.toggle('uploading', S.uploading);
@@ -2816,7 +2817,7 @@
       if (e.message === 'key') {
         ssave('chat-admin', S.adminKey = null);
         $('modLogin').hidden = false; $('modPanel').hidden = true;
-        $('modErr').textContent = 'The admin key stopped working. Enter it again.';
+        $('modErr').textContent = 'Your key stopped working. Enter it again.';
       } else toast("Couldn't reach the chat server");
     }
   }
@@ -2843,7 +2844,14 @@
     return r.body;
   }
 
+  // A Spokesperson key only gets the server list, with an Open button.
   function renderMod(st) {
+    S.spokes = !!st.spokes;
+    $('modTitle').textContent = S.spokes ? 'Spokesperson' : 'Mod tools';
+    for (const id of ['modSiteSec', 'modReportSec', 'modBanSec']) $(id).hidden = S.spokes;
+    $('modSrvHint').hidden = !S.spokes;
+    if (S.spokes) return renderModServers(st);
+
     $('modState').textContent = st.enabled ? 'on' : 'off';
     const tog = $('modToggle');
     tog.textContent = st.enabled ? 'Turn chat off' : 'Turn chat on';
@@ -2905,24 +2913,7 @@
       reps.append(tr);
     }
 
-    const srvs = $('modServers');
-    srvs.replaceChildren();
-    $('modSrvCount').textContent = `· ${st.servers.length} (plus ${st.groups || 0} group DMs)`;
-    if (!st.servers.length) emptyRow(srvs, 'No servers yet.', 6);
-    for (const s of st.servers) {
-      const tr = el('tr');
-      tr.append(el('td', '', s.name), el('td', 'code', s.code), el('td', '', String(s.members)), el('td', '', String(s.online)), el('td', '', fmtAgo(s.active)));
-      const td = el('td');
-      const open = el('button', 'btn ghost', 'Open');
-      open.addEventListener('click', () => modOpen(s.code));
-      const clear = el('button', 'btn ghost', 'Clear');
-      clear.addEventListener('click', () => { if (confirm(`Delete every message in ${s.name}?`)) refreshMod('clear', { code: s.code }); });
-      const del = el('button', 'btn danger', 'Delete');
-      del.addEventListener('click', () => { if (confirm(`Delete ${s.name} (${s.code})? Everyone in it loses it.`)) refreshMod('delete', { code: s.code }); });
-      td.append(open, clear, del);
-      tr.append(td);
-      srvs.append(tr);
-    }
+    renderModServers(st);
 
     const bans = $('modBans');
     bans.replaceChildren();
@@ -2940,6 +2931,30 @@
     }
   }
 
+  function renderModServers(st) {
+    const srvs = $('modServers');
+    srvs.replaceChildren();
+    $('modSrvCount').textContent = S.spokes ? `· ${st.servers.length}` : `· ${st.servers.length} (plus ${st.groups || 0} group DMs)`;
+    if (!st.servers.length) emptyRow(srvs, 'No servers yet.', 6);
+    for (const s of st.servers) {
+      const tr = el('tr');
+      tr.append(el('td', '', s.name), el('td', 'code', s.code), el('td', '', String(s.members)), el('td', '', String(s.online)), el('td', '', fmtAgo(s.active)));
+      const td = el('td');
+      const open = el('button', 'btn ghost', 'Open');
+      open.addEventListener('click', () => modOpen(s.code));
+      td.append(open);
+      if (!S.spokes) {
+        const clear = el('button', 'btn ghost', 'Clear');
+        clear.addEventListener('click', () => { if (confirm(`Delete every message in ${s.name}?`)) refreshMod('clear', { code: s.code }); });
+        const del = el('button', 'btn danger', 'Delete');
+        del.addEventListener('click', () => { if (confirm(`Delete ${s.name} (${s.code})? Everyone in it loses it.`)) refreshMod('delete', { code: s.code }); });
+        td.append(clear, del);
+      }
+      tr.append(td);
+      srvs.append(tr);
+    }
+  }
+
   $('modBtn').addEventListener('click', () => {
     if (!CONFIGURED) return toast("Chat isn't switched on yet");
     openMod();
@@ -2951,14 +2966,14 @@
     try {
       const { ok, status, data } = await post('/chat/admin', { key, action: 'status' });
       if (!ok) {
-        $('modErr').textContent = data.error === 'nokey' ? "The server doesn't have an admin key set (CHAT_ADMIN_KEY)."
+        $('modErr').textContent = data.error === 'nokey' ? "The server doesn't have any mod keys set (CHAT_ADMIN_KEY)."
           : status === 403 ? 'Wrong key. (Too many wrong tries locks mod tools for 15 minutes.)' : 'Something went wrong.';
         return;
       }
       ssave('chat-admin', S.adminKey = key);
       $('modLogin').hidden = true; $('modPanel').hidden = false;
       renderMod(data);
-      reconnectAll(); // rejoin everything as a site mod
+      reconnectAll(); // rejoin everything as a site mod or Spokesperson
     } catch (err) {
       $('modErr').textContent = "Couldn't reach the chat server.";
     }
@@ -2967,7 +2982,7 @@
   $('modLock').addEventListener('click', () => {
     ssave('chat-admin', S.adminKey = null);
     $('modDlg').close();
-    toast('Admin key forgotten');
+    toast(S.spokes ? 'Spokesperson key forgotten' : 'Admin key forgotten');
     for (const [code, srv] of S.servers) if (srv.viewOnly) dropServer(code);
     reconnectAll();
   });
