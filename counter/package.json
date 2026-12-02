@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "The Cloudflare Worker for the view counter and chat. Deployed by .github/workflows/deploy-counter.yml.",
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.16.0"
+  }
+}

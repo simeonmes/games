@@ -5,7 +5,8 @@ compatibility_date = "2025-09-01"
 [vars]
 ALLOWED_ORIGINS = "https://simeonmes.github.io"
 
-# Cloudflare Workers AI, for Chatbot's /ask answers in chat (see ASK_MODEL in chat.js).
+# Chatbot's /ask answers come from Claude when the ANTHROPIC_API_KEY secret is set (from the
+# deploy Action), and from Cloudflare Workers AI otherwise or if Claude fails (see chat.js).
 [ai]
 binding = "AI"
 

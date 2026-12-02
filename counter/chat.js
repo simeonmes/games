@@ -1,7 +1,7 @@
 // Chat for simeonmes.github.io/games, set up like Discord: servers joined with a 6-character
 // code, with channels, categories, custom roles and private channels; friends, DMs and group
 // DMs; pins, search, polls, slash commands, a trivia bot, game invites, "playing" status and
-// leaderboards from the site's games, and /ask, where Chatbot answers with Cloudflare Workers AI.
+// leaderboards from the site's games, and /ask, where Chatbot answers with Claude (or Workers AI).
 // Runs in the same free Cloudflare Worker as the view counter (see worker.js).
 //
 //   GET  /chat/ws/user?uid=…[&admin=KEY]                  WebSocket to your own profile: server
@@ -28,6 +28,7 @@
 // as salted hashes and are never sent to anyone.
 
 import { DurableObject } from 'cloudflare:workers';
+import Anthropic from '@anthropic-ai/sdk';
 import { checkText, checkWords, cleanText } from './filter.js';
 import { TRIVIA, EIGHT_BALL } from './trivia.js';
 
@@ -82,14 +83,16 @@ const BOARDS = new Set(['krillion', 'motox3m', 'skyward', 'idleminer', 'mountvei
 const INVITE_RE = /^(squint|krillion):\d{6}$/;
 const BOT = { pid: '000000000000', name: 'Chatbot', color: '#9be7ff', avatar: '🤖', role: 'bot' };
 
-// /ask: Chatbot answers questions with Cloudflare Workers AI (the [ai] binding in wrangler.toml).
-// Every answer uses some of the account's free daily AI allowance ("neurons", reset at midnight
-// UTC), so the limits below keep the whole site inside it. Bigger models answer better but use
-// more neurons per answer; if you change the model, check ASK_PER_DAY against the dashboard.
-const ASK_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+// /ask: Chatbot answers questions with Claude Haiku, through the Anthropic API, when the
+// ANTHROPIC_API_KEY secret is set. If it isn't, or a Claude call fails, Cloudflare Workers AI
+// answers instead (the [ai] binding in wrangler.toml, free up to a daily allowance).
+// Claude is billed per token: about $0.0001 per answer, so ASK_PER_DAY also caps the bill.
+const ASK_CLAUDE = 'claude-haiku-5-5';
+const ASK_CLAUDE_TOKENS = 400;       // most an answer can be; the instructions keep them shorter
+const ASK_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast'; // the Workers AI backup
+const ASK_TOKENS = 220;              // the same cap for the backup
 const ASK_MAX_Q = 300;               // characters per question
 const ASK_MAX_A = 700;               // characters per answer (longer ones are cut)
-const ASK_TOKENS = 220;              // how much the model may write; also caps the cost
 const ASK_GAP_MS = 20000;            // one question every 20 s per person
 const ASK_PER_PERSON = 20;           // questions per person per day
 const ASK_PER_DAY = 150;             // questions per day for the whole site
@@ -1564,7 +1567,7 @@ export class ChatServer extends Base {
         if (arg.length < 2 || arg.length > ASK_MAX_Q) return { error: 'ask' };
         const bad = checkText(arg);
         if (bad) return { error: bad };
-        if (!this.env.AI) return { error: 'askoff' };
+        if (!this.env.ANTHROPIC_API_KEY && !this.env.AI) return { error: 'askoff' };
         this.ask(ws, a, ch, text, arg).catch(() => this.send(ws, { t: 'notice', key: 'askerr' }));
         return { done: true };
       }
@@ -1588,19 +1591,14 @@ export class ChatServer extends Base {
     const typing = () => this.broadcastCh(ch.id, { t: 'typing', ch: ch.id, pid: BOT.pid, name: BOT.name });
     typing();
     const timer = setInterval(typing, 4000);
-    let answer = '';
+    let answer = '', refused = false;
     try {
-      const r = await this.env.AI.run(ASK_MODEL, {
-        messages: [{ role: 'system', content: ASK_SYSTEM }, { role: 'user', content: question }],
-        max_tokens: ASK_TOKENS
-      });
-      answer = cleanText(r && r.response);
-    } catch (e) {
-      console.log('ask failed', String(e && e.message || e));
+      ({ answer, refused } = await this.answer(question));
     } finally {
       clearInterval(timer);
     }
 
+    if (refused) answer = "Sorry, I can't answer that one here.";
     if (!answer) {
       await hub.askRefund(a.pid);
       return this.send(ws, { t: 'notice', key: 'askerr' });
@@ -1611,6 +1609,42 @@ export class ChatServer extends Base {
     if (answer.length > ASK_MAX_A) answer = answer.slice(0, ASK_MAX_A - 1).replace(/\s+\S*$/, '') + '…';
     if (!answer || checkWords(answer)) answer = "Sorry, I can't answer that one here.";
     this.post(BOT, ch.id, 'ask', answer, q.id, Date.now());
+  }
+
+  // Asks Claude, or Workers AI if Claude isn't set up or fails. { answer: '' } means nobody answered.
+  // A refusal from Claude is final: the backup isn't asked to answer what Claude turned down.
+  async answer(question) {
+    if (this.env.ANTHROPIC_API_KEY) {
+      try {
+        this.claude ??= new Anthropic({ apiKey: this.env.ANTHROPIC_API_KEY, timeout: 20000, maxRetries: 1 });
+        const r = await this.claude.messages.create({
+          model: ASK_CLAUDE,
+          max_tokens: ASK_CLAUDE_TOKENS,
+          // Thinking would spend the token cap before the answer, and a chat answer doesn't need it.
+          thinking: { type: 'disabled' },
+          system: ASK_SYSTEM,
+          messages: [{ role: 'user', content: question }]
+        });
+        if (r.stop_reason === 'refusal') return { answer: '', refused: true };
+        const text = cleanText(r.content.filter(b => b.type === 'text').map(b => b.text).join(' '));
+        if (text) return { answer: text, refused: false };
+      } catch (e) {
+        // The status says why: 401 is a wrong key, 429 too many requests, 529 overloaded.
+        console.log('claude failed', e instanceof Anthropic.APIError ? `${e.status} ${e.message}` : String(e && e.message || e));
+      }
+    }
+    if (this.env.AI) {
+      try {
+        const r = await this.env.AI.run(ASK_MODEL, {
+          messages: [{ role: 'system', content: ASK_SYSTEM }, { role: 'user', content: question }],
+          max_tokens: ASK_TOKENS
+        });
+        return { answer: cleanText(r && r.response), refused: false };
+      } catch (e) {
+        console.log('workers ai failed', String(e && e.message || e));
+      }
+    }
+    return { answer: '', refused: false };
   }
 
   clearTrivia() { for (const k of ['tq', 'tch', 'tby', 'tend']) this.sql.exec('DELETE FROM meta WHERE k = ?', k); }

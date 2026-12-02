@@ -11,6 +11,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install packages (the Claude SDK for /ask)
+        run: npm ci
+        working-directory: counter
       - uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -20,6 +23,8 @@ jobs:
           secrets: |
             CHAT_ADMIN_KEY
             CHAT_SPOKES_KEY
+            ANTHROPIC_API_KEY
         env:
           CHAT_ADMIN_KEY: ${{ secrets.CHAT_ADMIN_KEY }}
           CHAT_SPOKES_KEY: ${{ secrets.CHAT_SPOKES_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}

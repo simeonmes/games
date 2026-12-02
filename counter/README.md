@@ -14,6 +14,7 @@ Files:
   on/off switches. Each `ChatServer` holds one server: channels, messages, reactions, members,
   roles and server bans. Each `ChatUser` holds one person: profile, server list, DMs, blocks.
 - `filter.js`: the word and link filter. It runs on the server, so it can't be skipped.
+- `package.json`: the Anthropic SDK, for Chatbot's Claude answers. The deploy Action installs it.
 - `../site.js`: on every page; counts the view and holds a connection open while the page is open.
 - `../views/`: shows the view numbers. `../chat/`: the chat page.
 
@@ -125,26 +126,42 @@ The Action redeploys by itself whenever `counter/` changes on `main`.
 
 ## Chatbot (/ask)
 
-Chatbot's answers come from **Cloudflare Workers AI**, through the `[ai]` binding in
-`wrangler.toml`. It's part of the same Cloudflare account, so there's no extra key or sign-up.
+Chatbot answers with **Claude Haiku** (Anthropic's API) when the `ANTHROPIC_API_KEY` secret is
+set, and with **Cloudflare Workers AI** (the `[ai]` binding in `wrangler.toml`) if it isn't, or
+whenever a Claude call fails. So if the key stops working or runs out of credit, Chatbot keeps
+answering with the free model.
 
-- **Model:** `ASK_MODEL` at the top of `chat.js`. The list of models is in the Cloudflare dashboard
-  under **AI → Workers AI → Models**. Bigger models answer better but use more of the allowance.
-- **Behaviour:** `ASK_SYSTEM` in `chat.js` is the instruction the model gets before every
-  question (short answers, no links, suitable for teens, say when unsure). The model has no memory:
-  each question is answered on its own.
-- **Safety:** questions and answers both go through `filter.js`. Answers that fail are replaced
-  with "Sorry, I can't answer that one here", and links are taken out. Every answer is labelled
-  "AI answer · it can be wrong". Staff can delete Chatbot's messages like any others.
-- **Limits** (constants in `chat.js`): one question every 20 s per person, 20 per person per day,
-  and 150 a day for the whole site (`ASK_PER_DAY`). Failed answers don't count.
-- **Mod tools** has a switch to turn Chatbot off and shows how many answers were used today.
-- **Cost:** Workers AI has a free daily allowance, measured in "neurons" and reset at midnight UTC.
-  On the free Workers plan, going over doesn't cost anything; Chatbot just can't answer until the
-  reset. See how much you use in the dashboard under **AI → Workers AI**, and raise or lower
-  `ASK_PER_DAY` to match.
-- If the deploy Action fails after adding the `[ai]` binding, the Cloudflare API token may need
-  a **Workers AI** permission: edit the token in **My Profile → API Tokens** and add it.
+**Turning Claude on**
+
+1. In https://console.anthropic.com, set a monthly **spending limit** (Settings → Limits), e.g. $5.
+2. In this GitHub repo, go to **Settings → Secrets and variables → Actions** and add
+   `ANTHROPIC_API_KEY` with your key. Never put the key in a file or a chat message.
+3. Run **Actions → Deploy server (views + chat) → Run workflow** (or push a change to `counter/`).
+   To go back to Workers AI only, delete the secret here and also from the Worker in Cloudflare
+   (Workers & Pages → games-live → Settings → Variables and Secrets).
+
+**Settings** (top of `chat.js`)
+
+- `ASK_CLAUDE` is the Claude model, `ASK_MODEL` the Workers AI backup (the list is in the
+  Cloudflare dashboard under **AI → Workers AI → Models**).
+- `ASK_SYSTEM` is the instruction the model gets before every question (short answers, no links,
+  suitable for teens, say when unsure). Each question is answered on its own, with no memory.
+- Limits: one question every 20 s per person, 20 per person per day, and 150 a day for the whole
+  site (`ASK_PER_DAY`). Failed answers don't count.
+
+**Cost:** Claude Haiku is about $0.0001 per answer, so 150 answers a day is roughly $0.45 a month.
+`ASK_PER_DAY` caps it; the spending limit in the Anthropic Console is the backstop. Workers AI is
+free up to a daily allowance (reset at midnight UTC).
+
+**Safety:** questions and answers both go through `filter.js`. Answers that fail it, and questions
+Claude declines, get "Sorry, I can't answer that one here", and links are taken out. Every answer
+is labelled "AI answer · it can be wrong". Only the question text is sent to the AI: no names or
+ids. Staff can delete Chatbot's messages, and Mod tools has a switch to turn Chatbot off and shows
+how many answers were used today. Anthropic's usage policy has rules for products used by minors;
+read it before turning Claude on for a site kids use.
+
+**If answers stop:** the Worker's logs (Cloudflare dashboard → Workers & Pages → games-live → Logs)
+show `claude failed 401` for a wrong key, `429` for too many requests, or a Workers AI error.
 
 ## Testing locally
 
@@ -154,7 +171,8 @@ python3 -m http.server 8080          # from the games folder
 ```
 
 `wrangler dev` sends `/ask` questions to the real Workers AI, so it asks you to log in to
-Cloudflare and uses your real daily allowance.
+Cloudflare and uses your real daily allowance. Add `--var ANTHROPIC_API_KEY:your-key` to test
+with Claude (that uses real credit). Run `npm install` in `counter/` once first.
 
 Then open http://127.0.0.1:8080/chat/?server=127.0.0.1:8787 (the `server` setting only works
 on localhost). `chat/tools/` has automated tests: `server-test.mjs` (needs the `ws` package)
