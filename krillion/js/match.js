@@ -73,12 +73,19 @@ const Match = (() => {
     if (bank.index.has(k)) return bank.index.get(k);
     if (k.length < 5) return null;
     const max = k.length >= 9 ? 2 : 1;
+    // When a slip is equally close to two answers, take the more common one (it's the likelier
+    // meaning, and a typo then never scores more than the answer it was near). Two equally
+    // common answers are a real toss-up, so neither is accepted.
+    const pts = e => TIERS[e.tier].pts;
     let best = null, bestD = max + 1, tie = false;
     for (const [bk, entry] of bank.index) {
       if (bk.length < 4) continue;
       const d = lev(k, bk, max);
       if (d < bestD) { best = entry; bestD = d; tie = false; }
-      else if (d === bestD && entry !== best) tie = true;
+      else if (d === bestD && d <= max && entry !== best) {
+        if (pts(entry) < pts(best)) { best = entry; tie = false; }
+        else if (pts(entry) === pts(best)) tie = true;
+      }
     }
     return bestD <= max && !tie ? best : null;
   }

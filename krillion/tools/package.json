@@ -1,0 +1,9 @@
+{
+  "name": "krillion-bank-tools",
+  "private": true,
+  "description": "Word lists for words.mjs, which builds js/bank-words.js. The game itself needs none of this.",
+  "devDependencies": {
+    "cmu-pronouncing-dictionary": "3.0.0",
+    "wordlist-english": "1.2.1"
+  }
+}

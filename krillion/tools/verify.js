@@ -6,7 +6,7 @@ const ctx = { console };
 vm.createContext(ctx);
 // The same files, in the same order, as index.html loads them.
 const promptFiles = fs.existsSync(path.join(dir, "prompts")) ? fs.readdirSync(path.join(dir, "prompts")).filter(f => f.endsWith(".js")).sort().map(f => "prompts/" + f) : [];
-const files = ["data.js", ...promptFiles, "bank-extra.js", "bank-clever.js", "bank-more.js", "bank-wikidata.js", "bank-expanded.js", "match.js"].filter(f => fs.existsSync(path.join(dir, f)));
+const files = ["data.js", ...promptFiles, "bank-extra.js", "bank-clever.js", "bank-more.js", "bank-wikidata.js", "bank-expanded.js", "bank-words.js", "match.js"].filter(f => fs.existsSync(path.join(dir, f)));
 const html = fs.readFileSync(path.join(dir, "..", "index.html"), "utf8");
 for (const f of promptFiles) if (!html.includes(`js/${f}`)) { console.log(`✗ index.html doesn't load js/${f}`); process.exitCode = 1; }
 const src = files.map(f => fs.readFileSync(path.join(dir, f), "utf8")).join("\n");
@@ -33,7 +33,8 @@ for (const [pi, [q]] of PROMPTS.entries()) {
   for (const [k, e] of keyOf) for (const sfx of SUFFIXES) {
     if (k.length > sfx.length && k.endsWith(sfx) && keyOf.has(k.slice(0, -sfx.length))) dupes.push(e.shown);
   }
-  if (dupes.length) { bad++; console.log(`✗ ${q}: doubled answers → ${dupes.join(", ")}`); }
+  // In "Name a word that …" prompts, "jawbone" and "jaw" are different words, not one answer twice.
+  if (dupes.length && !q.startsWith("Name a word that")) { bad++; console.log(`✗ ${q}: doubled answers → ${dupes.join(", ")}`); }
   if (bank.entries.length < 150) small.push(`${bank.entries.length} ${q}`);
 }
 console.log(`under 150 answers: ${small.length}`);

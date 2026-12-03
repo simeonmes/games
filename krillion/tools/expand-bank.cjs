@@ -5,7 +5,7 @@ const root = path.join(__dirname, '..');
 const htmlPath = path.join(root, 'index.html');
 let html = fs.readFileSync(htmlPath, 'utf8');
 const scripts = [...html.matchAll(/src="(js\/[^"?]+\.js)/g)].map(m => m[1])
-  .filter(f => !['main', 'room', 'audio', 'scene', 'bank-expanded'].some(name => f === `js/${name}.js`));
+  .filter(f => !['main', 'room', 'audio', 'scene', 'bank-expanded', 'bank-words'].some(name => f === `js/${name}.js`));
 const ctx = vm.createContext({ console });
 vm.runInContext(scripts.map(f => fs.readFileSync(path.join(root, f), 'utf8')).join('\n') + ';this.api = {PROMPTS, Match, tiersFor};', ctx);
 const { PROMPTS, Match, tiersFor } = ctx.api;
