@@ -158,7 +158,8 @@ function playRound({ pi, prompt, secs, hud, onResolve, mode = "classic" }) {
   clearTimers();
   // Online rounds carry the host's exact text and bank; local prompt indices can differ.
   const bank = prompt ? Match.build(prompt.tiers) : bankFor(pi);
-  const round = { pi, bank, secs, mode, tried: new Set(), over: false, endsAt: 0, onResolve, live: false };
+  const text = prompt ? prompt.text : PROMPTS[pi][0];
+  const round = { pi, text, bank, secs, mode, tried: new Set(), over: false, endsAt: 0, onResolve, live: false };
   curRound = round;
   Scene.banners(true);
   screen.className = "play";
@@ -167,7 +168,7 @@ function playRound({ pi, prompt, secs, hud, onResolve, mode = "classic" }) {
     <div class="stage" id="stage">
       <div class="pcard">
         <div class="pcat">${esc(prompt ? prompt.category : categoryOf(pi))}</div>
-        <h2 class="ptext">${esc(prompt ? prompt.text : PROMPTS[pi][0])}</h2>
+        <h2 class="ptext">${esc(text)}</h2>
         <div class="phint">${mode === "noillirk" ? "▼ common answers sink deeper · Noillirk ▼" : "▼ rarer answers sink deeper ▼"}</div>
       </div>
     </div>
@@ -244,6 +245,7 @@ function guess(raw) {
   const hit = Match.find(r.bank, typed);
   if (hit) return endRound(hit, typed, "hit");
   r.tried.add(k);
+  Misses.add(r.text, typed);
   r.endsAt -= WRONG_COST * 1000;
   Sound.play("wrong");
   feedback(`"${typed}" was not accepted`, "bad");
@@ -257,6 +259,7 @@ function endRound(hit, typed, how) {
   if (!r || r.over) return;
   r.over = true;
   clearTimers();
+  Misses.flush();
   if (hit && hit.tier === "k" && r.mode !== "noillirk") { save.krillions++; persist(); }
   r.onResolve(hit, typed, r, how);
 }
@@ -588,7 +591,7 @@ function howTo() {
     <h2>${mode === "noillirk" ? "How to play Noillirk" : "How to dive"}</h2>
     <ol>
       <li>Each prompt asks you to name something, like <i>"Name a cheese."</i></li>
-      <li>You get <b>${ROUND_SECS} seconds</b> and one answer that counts. An answer that isn't in the bank costs <b>${WRONG_COST}s</b>; try again.</li>
+      <li>You get <b>${ROUND_SECS} seconds</b> and one answer that counts. An answer that isn't in the bank costs <b>${WRONG_COST}s</b>; try again. Answers the bank doesn't know are saved anonymously, so the good ones can be added.</li>
       <li><b>${mode === "noillirk" ? "Common answers score more" : "Rarer answers score more"}</b>, and every point sinks you <b>${METRES_PER_PT}m</b> deeper.</li>
       <li>Stuck? <b>Pass</b> skips the prompt for 0 points.</li>
     </ol>

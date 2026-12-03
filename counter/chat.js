@@ -125,6 +125,15 @@ async function sameKey(given, real) {
 }
 
 const hubStub = env => env.CHAT_HUB.get(env.CHAT_HUB.idFromName('hub'));
+
+// The mod key for other parts of the site (Krillion's miss list), with the same lockout after
+// too many wrong tries as Mod tools.
+export async function modKeyOk(req, env, key) {
+  if (!env.CHAT_ADMIN_KEY) return false;
+  const ip = await hash('ip:' + (req.headers.get('CF-Connecting-IP') || 'local'), 8);
+  return hubStub(env).adminTry(ip, await sameKey(String(key || ''), env.CHAT_ADMIN_KEY));
+}
+
 const srvStub = (env, code) => env.CHAT_SERVER.get(env.CHAT_SERVER.idFromName('srv:' + code));
 const userStub = (env, pid) => env.CHAT_USER.get(env.CHAT_USER.idFromName('user:' + pid));
 

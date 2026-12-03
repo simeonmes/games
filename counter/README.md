@@ -6,6 +6,9 @@ One free Cloudflare Worker runs two things for simeonmes.github.io/games:
   have the site open right now. Results: https://simeonmes.github.io/games/views/
 - **Chat.** Discord-style servers (joined with a 6-character code), channels and DMs on
   https://simeonmes.github.io/games/chat/
+- **Krillion misses.** Answers Krillion players typed that its answer bank didn't accept, so the
+  bank can grow where people actually look. Read them on
+  https://simeonmes.github.io/games/krillion/misses.html with the mod key (see below).
 
 Files:
 
@@ -169,6 +172,21 @@ read it before turning Claude on for a site kids use.
 
 **If answers stop:** the Worker's logs (Cloudflare dashboard → Workers & Pages → games-live → Logs)
 show `claude failed 401` for a wrong key, `429` for too many requests, or a Workers AI error.
+
+## Krillion misses
+
+`krillion/js/misses.js` sends each answer the game rejects, with its prompt, when the round
+ends: `POST /krillion/miss`. The `Counter` object keeps one row per prompt and answer, counting
+**player-days** (a browser that types the same thing twice on one day counts once). Browser ids
+are kept for the current day only, to spot those repeats. No names, IPs or chat ids are stored.
+
+- Answers go through `filter.js`; ones it blocks aren't stored.
+- Limits: 20 misses per request, 300 per browser per day, 20,000 new rows per day for the site.
+  Requests from other sites and from bots are ignored.
+- `krillion/misses.html` lists them (`POST /krillion/misses`). It asks for `CHAT_ADMIN_KEY`, the
+  mod key, with the same lockout after wrong tries as Mod tools. It can remove junk rows, hide
+  answers the bank has since learned, and copy the rest as JSON for
+  `krillion/tools/data/answer-supplement.json`.
 
 ## Testing locally
 

@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="robots" content="noindex">
+<title>Krillion — missed answers</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🦐</text></svg>">
+<style>
+  :root { color-scheme: dark; --bg: #0a1226; --panel: #121d38; --line: #24345e; --text: #e6ecff; --dim: #8fa0c9; --pink: #ff4f86; --green: #45e0a0; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px; background: var(--bg); color: var(--text); font: 15px/1.45 system-ui, sans-serif; }
+  main { max-width: 980px; margin: 0 auto; }
+  h1 { margin: 0 0 6px; font-size: 24px; }
+  .note { color: var(--dim); margin: 0 0 18px; }
+  form, .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 14px; }
+  input, select, button { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; }
+  input[type=number] { width: 64px; }
+  input[type=checkbox] { padding: 0; }
+  button { cursor: pointer; background: #1c2a52; }
+  button:hover { border-color: var(--pink); }
+  label { color: var(--dim); display: flex; gap: 6px; align-items: center; }
+  #status { color: var(--dim); min-height: 1.4em; }
+  #status.err { color: var(--pink); }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--dim); font-weight: 600; font-size: 13px; }
+  td.n { text-align: right; font-variant-numeric: tabular-nums; }
+  td.q { color: var(--dim); }
+  td.ok { color: var(--green); }
+  td.gone { color: var(--dim); font-style: italic; }
+  td button { padding: 2px 8px; font-size: 13px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>🦐 Missed answers</h1>
+  <p class="note">Answers players typed that the bank didn't accept, most common first. <b>Players</b> counts each browser once a day.
+    Answers worth keeping go in <code>tools/data/answer-supplement.json</code> (see <code>tools/ANSWER-BANK.md</code>). Needs the mod key, the same one as chat Mod tools.</p>
+
+  <form id="login">
+    <input type="password" id="key" placeholder="Mod key" autocomplete="current-password" required>
+    <button>Load</button>
+  </form>
+
+  <div class="controls" id="controls" hidden>
+    <select id="prompt"><option value="">All prompts</option></select>
+    <label>at least <input type="number" id="min" value="1" min="1"> players</label>
+    <label><input type="checkbox" id="hideOk" checked> hide answers the bank accepts now</label>
+    <input id="search" type="search" placeholder="Search answers">
+    <button type="button" id="copy">Copy shown as JSON</button>
+    <button type="button" id="reload">Reload</button>
+  </div>
+
+  <p id="status"></p>
+  <table id="list" hidden>
+    <thead><tr><th>Prompt</th><th>Answer</th><th>Players</th><th>Last seen</th><th>Bank now</th><th></th></tr></thead>
+    <tbody></tbody>
+  </table>
+</main>
+
+<script>
+"use strict";
+(() => {
+  const SERVER = "games-live.simeonmeseret18.workers.dev";
+  const SHOW_MAX = 1000;
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+  let rows = [], bankReady = null;
+  const banks = new Map();
+
+  function status(msg, err) { $("status").textContent = msg; $("status").className = err ? "err" : ""; }
+
+  // The answer bank, from the same script files the game loads (read from index.html), so
+  // the page can tell which misses the bank has since learned.
+  function loadBank() {
+    return fetch("index.html", { cache: "no-store" }).then(r => r.text()).then(html => {
+      const srcs = [...html.matchAll(/src="(js\/[^"]+)"/g)].map(m => m[1])
+        .filter(s => !/js\/(main|room|scene|audio|misses)\.js|vendor\//.test(s));
+      return srcs.reduce((p, src) => p.then(() => new Promise((ok, fail) => {
+        const el = document.createElement("script");
+        el.src = src; el.onload = ok; el.onerror = () => fail(new Error("couldn't load " + src));
+        document.head.appendChild(el);
+      })), Promise.resolve());
+    });
+  }
+
+  function bankOf(q) {
+    if (!banks.has(q)) {
+      const pi = PROMPTS.findIndex(p => p[0] === q);
+      banks.set(q, pi < 0 ? null : Match.build(tiersFor(pi)));
+    }
+    return banks.get(q);
+  }
+
+  function post(body) {
+    // Plain text, so the browser sends it without a CORS preflight.
+    return fetch("https://" + SERVER + "/krillion/misses", { method: "POST", body: JSON.stringify(body), cache: "no-store" })
+      .then(r => r.json().then(data => ({ ok: r.ok, data })));
+  }
+
+  function load() {
+    const key = $("key").value.trim();
+    if (!key) return;
+    status("Loading…");
+    Promise.all([post({ key, action: "list" }), bankReady]).then(([res]) => {
+      if (!res.ok) {
+        status(res.data.error === "key" ? "Wrong key (10 wrong tries lock this network out for 15 minutes)." : "The server said no: " + (res.data.error || "unknown error"), true);
+        return;
+      }
+      sessionStorage.setItem("krillion-mod-key", key);
+      rows = res.data.rows.map(r => {
+        const bank = bankOf(r.q);
+        const hit = bank && Match.find(bank, r.a);
+        return { ...r, bank: !!bank, hit };
+      });
+      const prompts = [...new Set(rows.map(r => r.q))].sort();
+      const sel = $("prompt"), was = sel.value;
+      sel.innerHTML = `<option value="">All prompts (${prompts.length})</option>` + prompts.map(q => `<option>${esc(q)}</option>`).join("");
+      if (prompts.includes(was)) sel.value = was;
+      $("login").hidden = true;
+      $("controls").hidden = false;
+      render();
+      status(`${res.data.total} different misses typed ${res.data.count} times in all.`);
+    }).catch(e => status("Couldn't reach the server (" + e.message + ").", true));
+  }
+
+  function shown() {
+    const q = $("prompt").value, min = +$("min").value || 1, hideOk = $("hideOk").checked;
+    const find = $("search").value.trim().toLowerCase();
+    return rows.filter(r => (!q || r.q === q) && r.n >= min && !(hideOk && r.hit) && (!find || r.a.includes(find)));
+  }
+
+  function render() {
+    const list = shown();
+    $("list").hidden = !list.length;
+    $("list").querySelector("tbody").innerHTML = list.slice(0, SHOW_MAX).map((r, i) => `<tr>
+      <td class="q">${esc(r.q)}</td>
+      <td>${esc(r.a)}</td>
+      <td class="n">${r.n}</td>
+      <td>${esc(r.last)}</td>
+      ${!r.bank ? `<td class="gone">prompt not in the game</td>`
+        : r.hit ? `<td class="ok">accepts it as ${esc(r.hit.shown)} (${esc(TIERS[r.hit.tier].name)})</td>`
+        : `<td></td>`}
+      <td><button type="button" data-i="${i}" title="Remove from the list">remove</button></td>
+    </tr>`).join("");
+    if (!list.length && rows.length) status("Nothing matches these filters.");
+    else if (list.length > SHOW_MAX) status(`Showing the first ${SHOW_MAX} of ${list.length}.`);
+  }
+
+  $("list").addEventListener("click", e => {
+    const b = e.target.closest("button[data-i]");
+    if (!b) return;
+    const r = shown()[+b.dataset.i];
+    if (!r || !confirm(`Remove "${r.a}" (${r.q}) from the list? It comes back if players type it again.`)) return;
+    post({ key: $("key").value.trim(), action: "delete", q: r.q, a: r.a }).then(res => {
+      if (!res.ok) return status("Couldn't remove it: " + (res.data.error || "unknown error"), true);
+      rows = rows.filter(x => x !== r);
+      render();
+    });
+  });
+
+  // { prompt: "answer|answer" }, ready to put under a tier in answer-supplement.json.
+  $("copy").addEventListener("click", () => {
+    const out = {};
+    for (const r of shown()) (out[r.q] ||= []).push(r.a);
+    const text = JSON.stringify(Object.fromEntries(Object.entries(out).map(([q, a]) => [q, a.join("|")])), null, 2);
+    navigator.clipboard.writeText(text).then(() => status("Copied " + shown().length + " answers."), () => status("Couldn't copy.", true));
+  });
+
+  $("login").addEventListener("submit", e => { e.preventDefault(); load(); });
+  $("reload").addEventListener("click", load);
+  for (const id of ["prompt", "min", "hideOk", "search"]) $(id).addEventListener("input", render);
+
+  bankReady = loadBank().catch(e => status(e.message, true));
+  const saved = sessionStorage.getItem("krillion-mod-key");
+  if (saved) { $("key").value = saved; load(); }
+})();
+</script>
+</body>
+</html>

@@ -8,15 +8,26 @@
 //   GET  /summary[?page=…]       JSON: on now, today, all time, per page views and unique
 //                                visitors, and 30 days of history for one page (or the site).
 //   GET  /counts                 JSON: all-time views per page, for the badges on the hub.
+//   POST /krillion/miss          Krillion answers the bank didn't accept (krillion/js/misses.js):
+//                                {"vid": …, "misses": [{"q": prompt, "a": answer}, …]}
+//   POST /krillion/misses        The collected misses, for krillion/misses.html. Needs the mod
+//                                key: {"key": …, "action": "list"} or {…, "action": "delete", "q", "a"}
 //   /chat/…                      The chat; see chat.js.
 
 import { DurableObject } from 'cloudflare:workers';
-import { handleChat } from './chat.js';
+import { handleChat, modKeyOk } from './chat.js';
+import { checkWords } from './filter.js';
 
 export { ChatHub, ChatServer, ChatUser } from './chat.js';
 
 const LIVE_TIMEOUT_MS = 75 * 1000; // site.js pings every 30s; two missed pings = gone
 const BOT_UA = /bot|crawl|spider|slurp|headless|lighthouse|preview|facebookexternalhit|curl|wget|python|node-fetch|go-http/i;
+
+// Krillion misses. Limits keep a script from filling the database.
+const MISS_BODY_MAX = 8000;        // bytes per request
+const MISS_PER_REQUEST = 20;
+const MISS_PER_PLAYER_DAY = 300;   // misses one browser can add per day
+const MISS_NEW_PER_DAY = 20000;    // new (prompt, answer) rows per day for the whole site
 
 export default {
   async fetch(req, env) {
@@ -40,6 +51,24 @@ export default {
       const res = await counter.fetch(req);
       // Browsers reuse this for 5 minutes, so reloading the hub doesn't spend a request each time.
       return new Response(res.body, { headers: { ...cors, 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=300' } });
+    }
+    if (url.pathname === '/krillion/miss' && req.method === 'POST') {
+      if (!allowed.includes(origin)) return new Response('forbidden', { status: 403 });
+      if (BOT_UA.test(req.headers.get('User-Agent') || '')) return new Response(null, { status: 204, headers: cors });
+      const body = await req.text();
+      if (body.length > MISS_BODY_MAX) return new Response('too big', { status: 413, headers: cors });
+      await counter.fetch(new Request('https://counter/krillion/miss', { method: 'POST', body }));
+      return new Response(null, { status: 204, headers: cors });
+    }
+    if (url.pathname === '/krillion/misses' && req.method === 'POST') {
+      let body = {};
+      try { body = JSON.parse(await req.text()); } catch (e) {}
+      const json = (data, status = 200) => Response.json(data, { status, headers: { ...cors, 'Cache-Control': 'no-store' } });
+      if (!env.CHAT_ADMIN_KEY) return json({ error: 'nokey' }, 403);
+      if (!(await modKeyOk(req, env, body.key))) return json({ error: 'key' }, 403);
+      // The Counter object is only reachable from here, so this inner request is already checked.
+      const res = await counter.fetch(new Request('https://counter/krillion/misses', { method: 'POST', body: JSON.stringify(body) }));
+      return json(await res.json(), res.status);
     }
     if (url.pathname === '/s' || url.pathname === '/p') {
       // Browsers always send Origin on these, so this keeps other sites from adding views.
@@ -82,10 +111,17 @@ export class Counter extends DurableObject {
       CREATE TABLE IF NOT EXISTS page_uniques (day TEXT NOT NULL, path TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (day, path));
       CREATE TABLE IF NOT EXISTS page_unique_totals (path TEXT PRIMARY KEY, n INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+      -- Krillion answers the bank didn't accept. n counts player-days: one browser typing the
+      -- same answer to the same prompt on one day counts once. miss_day holds today's browser
+      -- ids only, to spot those repeats; older days are deleted.
+      CREATE TABLE IF NOT EXISTS misses (q TEXT NOT NULL, a TEXT NOT NULL, n INTEGER NOT NULL, first TEXT NOT NULL, last TEXT NOT NULL, PRIMARY KEY (q, a));
+      CREATE TABLE IF NOT EXISTS miss_day (day TEXT NOT NULL, vid TEXT NOT NULL, q TEXT NOT NULL, a TEXT NOT NULL, PRIMARY KEY (day, vid, q, a));
     `);
     // Per-page unique counts started when this code was deployed; the views page says since when.
     this.sql.exec("INSERT OR IGNORE INTO meta VALUES ('uniques_since', ?)", today());
     this.prunedDay = null;
+    this.missPrunedDay = null;
     // Pings are answered without waking this object; the timestamp shows the page is still there.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
   }
@@ -131,6 +167,24 @@ export class Counter extends DurableObject {
       return new Response('ok');
     }
 
+    if (url.pathname === '/krillion/miss') {
+      let body = {};
+      try { body = JSON.parse(await req.text()); } catch (e) {}
+      this.recordMisses(cleanVid(body.vid), Array.isArray(body.misses) ? body.misses : []);
+      return new Response('ok');
+    }
+
+    if (url.pathname === '/krillion/misses') {
+      const body = await req.json();
+      if (body.action === 'delete') {
+        this.sql.exec('DELETE FROM misses WHERE q = ? AND a = ?', String(body.q || ''), String(body.a || ''));
+        return Response.json({ ok: true });
+      }
+      const rows = this.sql.exec('SELECT q, a, n, first, last FROM misses ORDER BY n DESC, last DESC LIMIT 5000').toArray();
+      const total = this.sql.exec('SELECT COUNT(*) AS rows, COALESCE(SUM(n), 0) AS n FROM misses').toArray()[0];
+      return Response.json({ rows, total: total.rows, count: total.n });
+    }
+
     if (url.pathname === '/counts') {
       const rows = this.sql.exec('SELECT path, SUM(n) AS n FROM views GROUP BY path').toArray();
       return Response.json({ pages: Object.fromEntries(rows.map(r => [r.path, r.n])) });
@@ -138,6 +192,31 @@ export class Counter extends DurableObject {
 
     const page = url.searchParams.get('page');
     return Response.json(this.summary(page ? cleanPath(page) : null));
+  }
+
+  recordMisses(vid, list) {
+    if (!vid) return;
+    const day = today();
+    if (this.missPrunedDay !== day) {
+      this.sql.exec('DELETE FROM miss_day WHERE day < ?', day);
+      this.missPrunedDay = day;
+    }
+    const one = (sql, ...args) => this.sql.exec(sql, ...args).toArray()[0].n;
+    let mine = one('SELECT COUNT(*) AS n FROM miss_day WHERE day = ? AND vid = ?', day, vid);
+    for (const m of list.slice(0, MISS_PER_REQUEST)) {
+      if (mine >= MISS_PER_PLAYER_DAY) break;
+      const q = String(m && m.q || '').slice(0, 100);
+      const a = String(m && m.a || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40);
+      if (!q.startsWith('Name ') || a.length < 2 || checkWords(a)) continue;
+      const fresh = this.sql.exec('INSERT INTO miss_day VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING 1', day, vid, q, a).toArray().length > 0;
+      if (!fresh) continue;
+      mine++;
+      const known = this.sql.exec('SELECT 1 FROM misses WHERE q = ? AND a = ?', q, a).toArray().length > 0;
+      if (known) this.sql.exec('UPDATE misses SET n = n + 1, last = ? WHERE q = ? AND a = ?', day, q, a);
+      else if (one('SELECT COUNT(*) AS n FROM misses WHERE first = ?', day) < MISS_NEW_PER_DAY) {
+        this.sql.exec('INSERT INTO misses VALUES (?, ?, 1, ?, ?)', q, a, day, day);
+      }
+    }
   }
 
   // 30 days of views and unique visitors, oldest first, for one page or (page = null) the whole site.
