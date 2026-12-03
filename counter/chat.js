@@ -126,6 +126,7 @@ async function sameKey(given, real) {
 
 const hubStub = env => env.CHAT_HUB.get(env.CHAT_HUB.idFromName('hub'));
 const srvStub = (env, code) => env.CHAT_SERVER.get(env.CHAT_SERVER.idFromName('srv:' + code));
+const counterStub = env => env.COUNTER.get(env.COUNTER.idFromName('site'));
 const userStub = (env, pid) => env.CHAT_USER.get(env.CHAT_USER.idFromName('user:' + pid));
 
 // Accepts the socket just long enough to say why it can't join, so the page can show it.
@@ -589,8 +590,14 @@ export class ChatHub extends Base {
     } else if (action === 'delete' && this.exists(code)) {
       await srvStub(this.env, code).destroy('deleted');
       this.drop(code);
+    } else if (action === 'fbdel' && Number.isInteger(a.id)) {
+      await counterStub(this.env).feedbackDelete(a.id);
+    } else if (action === 'fbclear') {
+      await counterStub(this.env).feedbackClear();
     }
-    return this.status();
+    // The feedback box's messages live with the view counter (worker.js); Mod tools shows them here.
+    const feedback = await counterStub(this.env).feedbackList().catch(() => null);
+    return { ...this.status(), feedback };
   }
 }
 

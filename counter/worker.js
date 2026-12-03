@@ -8,14 +8,23 @@
 //   GET  /summary[?page=…]       JSON: on now, today, all time, per page views and unique
 //                                visitors, and 30 days of history for one page (or the site).
 //   GET  /counts                 JSON: all-time views per page, for the badges on the hub.
+//   POST /feedback               {"path", "q", "text", "rating"} from the feedback box (site.js).
+//                                Read and deleted in chat's Mod tools (see ChatHub.admin).
 //   /chat/…                      The chat; see chat.js.
 
 import { DurableObject } from 'cloudflare:workers';
 import { handleChat } from './chat.js';
+import { cleanText } from './filter.js';
 
 export { ChatHub, ChatServer, ChatUser } from './chat.js';
 
 const LIVE_TIMEOUT_MS = 75 * 1000; // site.js pings every 30s; two missed pings = gone
+// Feedback box: what people can answer, and limits so nobody can flood it.
+const FEEDBACK_QS = new Set(['games', 'site', 'add', 'bug', 'other']);
+const FEEDBACK_MAX = 500;       // characters per message
+const FEEDBACK_GAP_MS = 30000;  // one message every 30 s per network
+const FEEDBACK_PER_DAY = 20;    // per network per day
+const FEEDBACK_KEEP = 1000;     // messages kept; older ones are deleted
 const BOT_UA = /bot|crawl|spider|slurp|headless|lighthouse|preview|facebookexternalhit|curl|wget|python|node-fetch|go-http/i;
 
 export default {
@@ -41,6 +50,16 @@ export default {
       // Browsers reuse this for 5 minutes, so reloading the hub doesn't spend a request each time.
       return new Response(res.body, { headers: { ...cors, 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=300' } });
     }
+    if (url.pathname === '/feedback' && req.method === 'POST') {
+      if (!allowed.includes(origin)) return new Response('forbidden', { status: 403 });
+      if (BOT_UA.test(req.headers.get('User-Agent') || '')) return new Response(null, { status: 204, headers: cors });
+      // The network is kept only as a salted hash that changes daily, just to apply the limits.
+      const ip = await sha('fb:' + today() + ':' + (req.headers.get('CF-Connecting-IP') || 'local'));
+      let body = {};
+      try { body = JSON.parse(await req.text()); } catch (e) {}
+      const r = await counter.feedbackAdd(ip, body);
+      return Response.json(r, { status: r.ok ? 200 : 400, headers: { ...cors, 'Cache-Control': 'no-store' } });
+    }
     if (url.pathname === '/s' || url.pathname === '/p') {
       // Browsers always send Origin on these, so this keeps other sites from adding views.
       if (!allowed.includes(origin)) return new Response('forbidden', { status: 403 });
@@ -65,6 +84,11 @@ function today() {
   return new Date().toISOString().slice(0, 10);
 }
 
+async function sha(s) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('games-feedback-v1' + s));
+  return [...new Uint8Array(buf)].slice(0, 8).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
 export class Counter extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
@@ -82,6 +106,9 @@ export class Counter extends DurableObject {
       CREATE TABLE IF NOT EXISTS page_uniques (day TEXT NOT NULL, path TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (day, path));
       CREATE TABLE IF NOT EXISTS page_unique_totals (path TEXT PRIMARY KEY, n INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+      -- Feedback box. ip is a daily-changing hash, used only for the limits.
+      CREATE TABLE IF NOT EXISTS feedback (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, path TEXT NOT NULL, q TEXT NOT NULL, text TEXT NOT NULL, rating INTEGER NOT NULL DEFAULT 0, ip TEXT NOT NULL);
     `);
     // Per-page unique counts started when this code was deployed; the views page says since when.
     this.sql.exec("INSERT OR IGNORE INTO meta VALUES ('uniques_since', ?)", today());
@@ -110,6 +137,29 @@ export class Counter extends DurableObject {
       this.sql.exec('INSERT INTO page_unique_totals VALUES (?, 1) ON CONFLICT (path) DO UPDATE SET n = n + 1', path);
     }
   }
+
+  // ---------- feedback box ----------
+
+  feedbackAdd(ip, b) {
+    const q = String(b.q || '');
+    const text = cleanText(b.text).slice(0, FEEDBACK_MAX);
+    const rating = Number.isInteger(b.rating) && b.rating >= 1 && b.rating <= 5 ? b.rating : 0;
+    if (!FEEDBACK_QS.has(q) || text.length < 2) return { ok: false, error: 'bad' };
+    const now = Date.now();
+    const mine = this.sql.exec('SELECT COUNT(*) AS n, MAX(ts) AS last FROM feedback WHERE ip = ?', ip).toArray()[0];
+    if (mine.last && now - mine.last < FEEDBACK_GAP_MS) return { ok: false, error: 'slow', wait: FEEDBACK_GAP_MS - (now - mine.last) };
+    if (mine.n >= FEEDBACK_PER_DAY) return { ok: false, error: 'many' };
+    this.sql.exec('INSERT INTO feedback (ts, path, q, text, rating, ip) VALUES (?, ?, ?, ?, ?, ?)', now, cleanPath(b.path), q, text, rating, ip);
+    this.sql.exec('DELETE FROM feedback WHERE id NOT IN (SELECT id FROM feedback ORDER BY id DESC LIMIT ?)', FEEDBACK_KEEP);
+    return { ok: true };
+  }
+
+  // For Mod tools (called by ChatHub after it has checked the admin key).
+  feedbackList() {
+    return this.sql.exec('SELECT id, ts, path, q, text, rating FROM feedback ORDER BY id DESC LIMIT 300').toArray();
+  }
+  feedbackDelete(id) { this.sql.exec('DELETE FROM feedback WHERE id = ?', id); }
+  feedbackClear() { this.sql.exec('DELETE FROM feedback'); }
 
   async fetch(req) {
     const url = new URL(req.url);
