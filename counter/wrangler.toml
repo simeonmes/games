@@ -42,3 +42,12 @@ new_sqlite_classes = ["ChatHub", "ChatRoom"]
 tag = "v3"
 new_sqlite_classes = ["ChatServer", "ChatUser"]
 deleted_classes = ["ChatRoom"]
+
+# Krillion live rooms (krillion-room.js): one object per room code.
+[[durable_objects.bindings]]
+name = "KRILLION_ROOM"
+class_name = "KrillionRoom"
+
+[[migrations]]
+tag = "v4"
+new_sqlite_classes = ["KrillionRoom"]

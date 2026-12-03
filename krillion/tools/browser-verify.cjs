@@ -1,10 +1,14 @@
-// Optional end-to-end test: install Playwright and Chromium before running.
+// Optional end-to-end test of a two-player room. Needs Playwright and Chromium, and a local
+// copy of the server running (from counter/, see counter/README.md "Testing locally"):
+//   npx wrangler dev --port 8787 --var "ALLOWED_ORIGINS:http://127.0.0.1:8080" …
+//   node krillion/tools/browser-verify.cjs [server host:port, default 127.0.0.1:8787]
 const { chromium } = require('playwright');
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
 const root = path.resolve(__dirname, '../..');
+const SERVER = process.argv[2] || '127.0.0.1:8787';
 const server = http.createServer((req, res) => {
   if (req.url === '/favicon.ico') { res.writeHead(204); return res.end(); }
   const name = path.resolve(root, '.' + decodeURIComponent(new URL(req.url, 'http://localhost').pathname));
@@ -17,7 +21,8 @@ const server = http.createServer((req, res) => {
   });
 });
 (async () => {
-  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  // Port 8080, because the local server only accepts rooms from the page origin it was given.
+  await new Promise(r => server.listen(8080, '127.0.0.1', r));
   const port = server.address().port;
   const browser = await chromium.launch({ headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
   const errors = [];
@@ -25,7 +30,7 @@ const server = http.createServer((req, res) => {
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     const page = await context.newPage();
     page.on('pageerror', error => errors.push(error.message));
-    await page.goto(`http://127.0.0.1:${port}/krillion/`);
+    await page.goto(`http://127.0.0.1:${port}/krillion/?server=${SERVER}`);
     await page.locator("#closeHow").click();
     return page;
   }
@@ -69,6 +74,6 @@ const server = http.createServer((req, res) => {
     await guest.locator('#ans').waitFor();
     assert.equal(await guest.locator('.ptext').textContent(), 'Name a cheese');
     assert.deepEqual(errors, []);
-    console.log('PASS: real PeerJS room, incompatible local catalogs, two scored rounds, final results and replay; no page errors.');
+    console.log('PASS: room through the local server, incompatible local catalogs, two scored rounds, final results and replay; no page errors.');
   } finally { await browser.close(); await new Promise(r => server.close(r)); }
 })().catch(error => { console.error(error); process.exitCode = 1; server.close(); });

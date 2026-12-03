@@ -6,6 +6,8 @@ One free Cloudflare Worker runs two things for simeonmes.github.io/games:
   have the site open right now. Results: https://simeonmes.github.io/games/views/
 - **Chat.** Discord-style servers (joined with a 6-character code), channels and DMs on
   https://simeonmes.github.io/games/chat/
+- **Krillion rooms.** Live multiplayer rooms for Krillion: every player's browser connects to
+  one Durable Object per room code, which passes messages between the host and the guests.
 - **Krillion misses.** Answers Krillion players typed that its answer bank didn't accept, so the
   bank can grow where people actually look. Read them on
   https://simeonmes.github.io/games/krillion/misses.html with the mod key (see below).
@@ -178,6 +180,23 @@ read it before turning Claude on for a site kids use.
 **If answers stop:** the Worker's logs (Cloudflare dashboard → Workers & Pages → games-live → Logs)
 show `claude failed 401` for a wrong key, `429` for too many requests, or a Workers AI error.
 
+## Krillion rooms
+
+`krillion-room.js` holds one `KrillionRoom` object per six-digit room code. The host's browser
+still runs the game (prompts, scoring, results, in `krillion/js/room.js`); the object only passes
+messages along, stamps each guest's messages with that guest's id so nobody can pose as someone
+else, and tells the host when guests join or leave. It doesn't store the game.
+
+- A host whose connection drops has 30 seconds to come back (its browser retries with a secret
+  token the room gave it). After that the guests are told the room closed and the code is free.
+- Only pages on `ALLOWED_ORIGINS` can open rooms. Guest messages are capped at 4 KB, the host's
+  at 1 MB (a prompt carries its whole answer list), and a room holds at most 12 guests.
+- Sockets hibernate between messages, so idle rooms cost nothing. Each message counts as 1/20 of
+  a request against the free plan's daily 100,000.
+
+`krillion/tools/browser-verify.cjs` plays a two-player room in Chromium against `wrangler dev`
+(see Testing locally). Squint still connects players through the public PeerJS server.
+
 ## Krillion misses
 
 `krillion/js/misses.js` sends each answer the game rejects, with its prompt, when the round
@@ -203,6 +222,9 @@ python3 -m http.server 8080          # from the games folder
 `wrangler dev` sends `/ask` questions to the real Workers AI, so it asks you to log in to
 Cloudflare and uses your real daily allowance. Add `--var ANTHROPIC_API_KEY:your-key` to test
 with Claude (that uses real credit). Run `npm install` in `counter/` once first.
+
+For Krillion rooms, open http://127.0.0.1:8080/krillion/?server=127.0.0.1:8787 in two windows,
+or run `node krillion/tools/browser-verify.cjs`.
 
 Then open http://127.0.0.1:8080/chat/?server=127.0.0.1:8787 (the `server` setting only works
 on localhost). `chat/tools/` has automated tests: `server-test.mjs` (needs the `ws` package)

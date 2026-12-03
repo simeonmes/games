@@ -14,6 +14,7 @@
 //                                key: {"key": …, "action": "list"} or {…, "action": "delete", "q", "a"}
 //   POST /feedback               {"path", "q", "text", "rating"} from the feedback box (site.js).
 //                                Read and deleted in chat's Mod tools (see ChatHub.admin).
+//   GET  /krillion/room/<code>   WebSocket for a Krillion live room; see krillion-room.js.
 //   /chat/…                      The chat; see chat.js.
 
 import { DurableObject } from 'cloudflare:workers';
@@ -21,6 +22,7 @@ import { handleChat, modKeyOk } from './chat.js';
 import { checkWords, cleanText } from './filter.js';
 
 export { ChatHub, ChatServer, ChatUser } from './chat.js';
+export { KrillionRoom } from './krillion-room.js';
 
 const LIVE_TIMEOUT_MS = 75 * 1000; // site.js pings every 30s; two missed pings = gone
 // Feedback box: what people can answer, and limits so nobody can flood it.
@@ -59,6 +61,12 @@ export default {
       const res = await counter.fetch(req);
       // Browsers reuse this for 5 minutes, so reloading the hub doesn't spend a request each time.
       return new Response(res.body, { headers: { ...cors, 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=300' } });
+    }
+    const room = url.pathname.match(/^\/krillion\/room\/(\d{6})$/);
+    if (room) {
+      if (req.headers.get('Upgrade') !== 'websocket') return new Response('expected websocket', { status: 426 });
+      if (!allowed.includes(origin)) return new Response('forbidden', { status: 403 });
+      return env.KRILLION_ROOM.get(env.KRILLION_ROOM.idFromName('room:' + room[1])).fetch(req);
     }
     if (url.pathname === '/krillion/miss' && req.method === 'POST') {
       if (!allowed.includes(origin)) return new Response('forbidden', { status: 403 });

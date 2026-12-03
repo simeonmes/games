@@ -15,7 +15,7 @@ let completeAnimation;
 const ctx = vm.createContext({ console, URLSearchParams, location: { search: '', pathname: '/krillion/' }, history: { replaceState() {} },
   localStorage: { getItem: () => null }, window: {}, document: {}, navigator: {},
   ROUND_SECS: 25, COUNTDOWN: 3, METRES_PER_PT: 10, curRound: null, onQuit: null,
-  clearTimers() {}, setTimeout: () => 1, clearTimeout() {},
+  clearTimers() {}, setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
   screen: element('screen'), $: element, esc: String, fmt: String, fmtM: n => `${n}m`,
   muteBtn: () => '', hudHTML: () => '', squaresHTML: () => '', Sound: { play() {} },
   Scene: { banners() {}, set() {}, zone: () => ({ name: 'Ocean' }) },

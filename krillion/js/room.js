@@ -1,13 +1,16 @@
 "use strict";
 // Live rooms: one player hosts, friends join with a six-digit code, and everyone dives the
-// same prompts at the same time over peer-to-peer connections (PeerJS; its free public server
-// only introduces the browsers to each other). The host's browser runs the room: it picks the
-// prompts, scores every answer itself and sends out the results. An answer nobody else in the
-// room gave earns a bonus.
+// same prompts at the same time. The host's browser runs the room: it picks the prompts,
+// scores every answer itself and sends out the results. An answer nobody else in the room gave
+// earns a bonus. Every browser keeps a WebSocket to the room on the site's own server
+// (counter/krillion-room.js), which only passes messages between the host and the guests.
 
 const Room = (() => {
-  const PROTO = 3;
-  const ID_PREFIX = "krillion-room-";
+  const PROTO = 4;
+  const SERVER = "games-live.simeonmeseret18.workers.dev";
+  const PING_MS = 30000;      // keeps idle connections open
+  const HOST_RETRY_MS = 2000; // a host that loses its connection tries again this often…
+  const HOST_RETRIES = 12;    // …this many times (the server holds the room for 30 seconds)
   const COLORS = ["#ff4f86", "#7fe3f5", "#ffd23f", "#63b7ff", "#c79bff", "#ff8a3d", "#45e0a0", "#ff9e9e"];
   const MAX_PLAYERS = COLORS.length;
   const ONLY_YOU = 15;
@@ -17,7 +20,9 @@ const Room = (() => {
   const ADJ = ["Salty", "Drifting", "Sunken", "Brine", "Coral", "Murky", "Tidal", "Glowing", "Bubbly", "Sleepy", "Rogue", "Lucky", "Deep", "Stormy", "Pearl", "Inky"];
   const ANIMAL = ["Krill", "Squid", "Eel", "Urchin", "Otter", "Narwhal", "Puffer", "Walrus", "Shrimp", "Manta", "Seal", "Clam", "Lobster", "Gull", "Orca", "Octopus"];
 
-  let peer = null, role = null, code = "", me = "", hostConn = null, leaving = false, joinTimer = 0;
+  let sock = null, role = null, code = "", me = "", hostConn = null, leaving = false, joinTimer = 0;
+  let hostToken = "", pingTimer = 0, retryTimer = 0, retries = 0;
+  const conns = new Map();  // host only: guest id -> { open, send }
   let H = null;             // host only: the room's real state
   let view = null;          // everyone: the latest room snapshot from the host
   let ui = "";              // which room screen is showing
@@ -35,29 +40,20 @@ const Room = (() => {
 
   const urlParam = k => new URLSearchParams(location.search).get(k);
 
-  // ?peer=host:port points at a self-run PeerJS server (used for local testing).
-  function peerOpts() {
-    const q = urlParam("peer");
-    if (q) {
-      const [host, port] = q.split(":");
-      return { host, port: +port || 9000, path: "/", secure: false, debug: 0 };
-    }
-    return { debug: 0 };
+  // ?server=host:port points at a local copy of the server (wrangler dev), for testing. It
+  // only works on a page opened from this computer.
+  const localServer = () => /^(localhost|127\.0\.0\.1)$/.test(location.hostname) && urlParam("server");
+  function roomSocket(c, query) {
+    const base = localServer() ? `ws://${localServer()}` : `wss://${SERVER}`;
+    const ws = new WebSocket(`${base}/krillion/room/${c}?${query}`);
+    clearInterval(pingTimer);
+    pingTimer = setInterval(() => { if (ws.readyState === 1) ws.send("ping"); }, PING_MS);
+    return ws;
   }
-
-  function loadPeer() {
-    if (window.Peer) return Promise.resolve();
-    return new Promise((ok, fail) => {
-      const s = document.createElement("script");
-      s.src = "js/vendor/peerjs.min.js?v=1";
-      s.onload = ok;
-      s.onerror = () => fail(new Error("load"));
-      document.head.appendChild(s);
-    });
-  }
+  const parse = e => { if (e.data === "pong") return null; try { return JSON.parse(e.data); } catch (err) { return null; } };
 
   function inviteLink() {
-    const extra = urlParam("peer") ? `&peer=${encodeURIComponent(urlParam("peer"))}` : "";
+    const extra = localServer() ? `&server=${encodeURIComponent(localServer())}` : "";
     return `${location.origin}${location.pathname}?room=${code}${extra}`;
   }
 
@@ -146,101 +142,145 @@ const Room = (() => {
     Sound.play("wrong");
   }
 
-  function errText(err) {
-    const t = err && err.type;
-    if (t === "peer-unavailable") return `There's no room ${code}. Check the code with your host.`;
-    if (t === "browser-incompatible") return "This browser can't make peer-to-peer connections. Try Chrome, Edge, Firefox or Safari.";
-    if (t === "network" || t === "server-error" || t === "socket-error" || t === "socket-closed")
-      return "Couldn't reach the matchmaking server. Check your internet connection and try again.";
-    if (err && err.message === "load") return "Couldn't load the multiplayer code. Refresh the page and try again.";
-    return "Something went wrong connecting. Try again.";
-  }
+  const NO_SERVER = "Couldn't reach the room server. Check your internet connection and try again.";
 
-  async function create() {
+  function create() {
     takeName();
     busy("Creating a room…");
-    try { await loadPeer(); } catch (e) { return error(errText(e)); }
     tryHost(0);
   }
 
+  // Asks the server for a room with a new code; another host may already have it.
   function tryHost(attempt) {
     code = newCode();
-    const p = new Peer(ID_PREFIX + code, peerOpts());
-    p.on("open", id => {
-      peer = p; role = "host"; me = id; leaving = false;
-      H = {
-        players: [{ id, name: myName, color: COLORS[0], score: 0, picks: [], conn: null }],
-        count: createOpts.count, secs: createOpts.secs, phase: "lobby", prompts: [], i: -1, dive: 0, answers: {}, timer: 0, currentPrompt: null, lastReveal: null,
-      };
-      p.on("connection", hostOnConn);
-      history.replaceState(null, "", inviteLink());
-      Sound.play("ping");
-      hostSync();
-    });
-    p.on("error", err => {
-      if (err.type === "unavailable-id" && attempt < 5 && !peer) { p.destroy(); tryHost(attempt + 1); return; }
-      if (peer !== p) { p.destroy(); error(errText(err)); return; }
-      if (err.type === "peer-unavailable") return;   // a guest vanished mid-handshake
-      toast("Connection trouble. Your room is still open.");
-    });
-    p.on("disconnected", () => { if (peer === p && !p.destroyed && !leaving) p.reconnect(); });
+    leaving = false;
+    hostConnect(attempt);
   }
 
-  async function joinRoom(c) {
+  // The host's socket. With a token it takes back its own room after a dropped connection.
+  function hostConnect(attempt, token) {
+    const ws = roomSocket(code, "role=host" + (token ? "&token=" + encodeURIComponent(token) : ""));
+    sock = ws;
+    ws.onmessage = e => {
+      if (sock !== ws) return;
+      const m = parse(e);
+      if (!m) return;
+      if (m.t === "open") hostOpen(m);
+      else if (m.t === "taken") {
+        if (H) return roomLost();
+        if (attempt < 5) tryHost(attempt + 1);
+        else { cleanup(); error("Couldn't find a free room code. Try again."); }
+      }
+      else if (m.t === "join") conns.set(m.from, guestConn(m.from));
+      else if (m.t === "leave") { const c = conns.get(m.from); if (c) c.open = false; conns.delete(m.from); hostDrop(m.from); }
+      else if (m.from) hostReceive(m.from, m.m, conns.get(m.from) || guestConn(m.from));
+    };
+    ws.onclose = () => {
+      if (sock !== ws || leaving) return;
+      if (!H) { cleanup(); return error(NO_SERVER); }
+      hostRetry();
+    };
+  }
+
+  function hostOpen(m) {
+    hostToken = m.token;
+    retries = 0;
+    clearTimeout(retryTimer);
+    if (H) {
+      // Back after a dropped connection: forget guests who left meanwhile.
+      const still = new Set(m.guests);
+      for (const p of H.players.slice()) if (p.id !== me && !still.has(p.id)) { conns.delete(p.id); hostDrop(p.id); }
+      toast("Reconnected");
+      return hostSync();
+    }
+    role = "host"; me = m.id;
+    H = {
+      players: [{ id: me, name: myName, color: COLORS[0], score: 0, picks: [], conn: null }],
+      count: createOpts.count, secs: createOpts.secs, phase: "lobby", prompts: [], i: -1, dive: 0, answers: {}, timer: 0, currentPrompt: null, lastReveal: null,
+    };
+    history.replaceState(null, "", inviteLink());
+    Sound.play("ping");
+    hostSync();
+  }
+
+  // Each failed try closes its socket, which lands back here.
+  function hostRetry() {
+    if (retries === 0) toast("Connection lost. Reconnecting…");
+    if (retries++ >= HOST_RETRIES) return roomLost();
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(() => { if (H && !leaving) hostConnect(0, hostToken); }, HOST_RETRY_MS);
+  }
+
+  function roomLost() {
+    cleanup();
+    home();
+    toast("Lost the connection, so the room closed");
+  }
+
+  // What the host's room code uses to talk to one guest.
+  function guestConn(id) {
+    const c = { peer: id, open: true, send: msg => { if (c.open && sock && sock.readyState === 1) sock.send(JSON.stringify({ to: id, m: msg })); } };
+    return c;
+  }
+
+  function joinRoom(c) {
     takeName();
     code = c;
     busy(`Joining room ${c}…`);
-    try { await loadPeer(); } catch (e) { return error(errText(e)); }
     leaving = false;
-    const p = new Peer(peerOpts());
-    peer = p;
-    joinTimer = setTimeout(() => { if (role !== "guest") { cleanup(); error(`Couldn't connect to room ${c}. Check the code and try again.`); } }, 15000);
-    p.on("open", () => {
-      const conn = p.connect(ID_PREFIX + c, { reliable: true });
-      hostConn = conn;
-      conn.on("open", () => {
+    const ws = roomSocket(c, "role=guest");
+    sock = ws;
+    const fail = msg => { clearTimeout(joinTimer); cleanup(); error(msg); };
+    joinTimer = setTimeout(() => { if (role !== "guest") fail(`Couldn't connect to room ${c}. Check the code and try again.`); }, 15000);
+    ws.onmessage = e => {
+      if (sock !== ws) return;
+      const m = parse(e);
+      if (!m) return;
+      if (m.t === "open") {
         clearTimeout(joinTimer);
         role = "guest";
-        me = p.id;
-        conn.send({ t: "hello", name: myName, v: PROTO });
-      });
-      conn.on("data", onMsg);
-      conn.on("close", hostGone);
-      conn.on("error", hostGone);
-    });
-    p.on("error", err => {
-      if (role === "guest" && err.type !== "peer-unavailable") { toast("Connection trouble…"); return; }
-      clearTimeout(joinTimer);
-      cleanup();
-      error(errText(err));
-    });
+        me = m.id;
+        hostConn = { open: true, send: msg => { if (ws.readyState === 1) ws.send(JSON.stringify(msg)); } };
+        hostConn.send({ t: "hello", name: myName, v: PROTO });
+      }
+      else if (m.t === "nohost") fail(`There's no room ${c}. Check the code with your host.`);
+      else if (m.t === "full") fail("That room is full.");
+      else if (m.t === "hostgone") hostGone();
+      else onMsg(m);
+    };
+    ws.onclose = () => {
+      if (sock !== ws || leaving) return;
+      if (role === "guest") hostGone("Lost the connection to the room");
+      else fail(NO_SERVER);
+    };
   }
 
-  function hostGone() {
+  function hostGone(msg) {
     if (leaving || role !== "guest") return;
     cleanup();
     home();
-    toast("The host closed the room");
+    toast(msg || "The host closed the room");
   }
 
   function cleanup() {
     clearTimeout(joinTimer);
+    clearTimeout(retryTimer);
+    clearInterval(pingTimer);
     if (H) clearTimeout(H.timer);
-    const p = peer;
-    peer = null; role = null; hostConn = null; H = null; view = null; ui = ""; roundI = -1; picks = [];
+    const ws = sock;
+    sock = null; role = null; hostConn = null; H = null; view = null; ui = ""; roundI = -1; picks = [];
+    hostToken = ""; retries = 0; conns.clear();
     roundToken++; roundDive = -1;
     playing = false; held = null;
-    if (p && !p.destroyed) { leaving = true; try { p.destroy(); } catch (e) {} }
-    if (urlParam("room")) history.replaceState(null, "", location.pathname + (urlParam("peer") ? `?peer=${encodeURIComponent(urlParam("peer"))}` : ""));
+    if (ws) { leaving = true; try { ws.close(); } catch (e) {} }
+    if (urlParam("room")) history.replaceState(null, "", location.pathname + (localServer() ? `?server=${encodeURIComponent(localServer())}` : ""));
   }
 
   function leave() {
     leaving = true;
     if (role === "host" && H) {
       for (const p of H.players) if (p.conn && p.conn.open) p.conn.send({ t: "bye", msg: "The host closed the room" });
-      const p = peer;
-      peer = null;
-      setTimeout(() => { try { p.destroy(); } catch (e) {} }, 300);
+      if (sock && sock.readyState === 1) sock.send(JSON.stringify({ close: true }));
     }
     cleanup();
     home();
@@ -267,18 +307,13 @@ const Room = (() => {
   const hostSync = () => broadcast(snapshot());
   const allIn = () => H.players.every(p => p.waiting || H.answers[p.id]);
 
-  function hostOnConn(conn) {
-    conn.on("data", m => hostReceive(conn.peer, m, conn));
-    conn.on("close", () => hostDrop(conn.peer));
-    conn.on("error", () => hostDrop(conn.peer));
-  }
-
   function hostReceive(id, m, conn) {
     if (!H || !m || typeof m !== "object") return;
     if (m.t === "hello" && conn) {
-      if (m.v !== PROTO) { conn.send({ t: "bye", msg: "Your game is out of date. Refresh the page and try again." }); return; }
+      const refuse = msg => { conn.send({ t: "bye", msg }); if (sock && sock.readyState === 1) sock.send(JSON.stringify({ kick: id })); };
+      if (m.v !== PROTO) { refuse("Your game is out of date. Refresh the page and try again."); return; }
       if (H.players.some(p => p.id === id)) return;
-      if (H.players.length >= MAX_PLAYERS) { conn.send({ t: "bye", msg: "That room is full." }); return; }
+      if (H.players.length >= MAX_PLAYERS) { refuse("That room is full."); return; }
       const used = new Set(H.players.map(p => p.color));
       H.players.push({
         id, conn, score: 0, picks: [], waiting: H.phase === "prompt",   // sits out a prompt already running
