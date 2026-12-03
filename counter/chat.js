@@ -78,9 +78,9 @@ const EMOJI = new Set(['🎮', '👾', '🐱', '🐶', '🦊', '🐸', '🐼', '
 const RESERVED = /(admin|moderator|^mod$|^mods$|staff|official|system|server|owner|chatbot)/i;
 const STATUSES = new Set(['online', 'away', 'dnd']);
 // Game folders on the site, for "Playing …". The page has the display names.
-const GAMES = new Set(['rocket-league', 'brawl-arena', 'mount-veil', 'moto-x3m', 'skyward', 'idle-miner', 'pack-rips', 'krillion', 'squint']);
+const GAMES = new Set(['rocket-league', 'brawl-arena', 'mount-veil', 'skyward', 'idle-miner', 'pack-rips', 'krillion', 'squint']);
 // Leaderboards the chat page can fill in from the games' own saves.
-const BOARDS = new Set(['krillion', 'motox3m', 'skyward', 'idleminer', 'mountveil']);
+const BOARDS = new Set(['krillion', 'skyward', 'idleminer', 'mountveil']);
 const INVITE_RE = /^(squint|krillion):\d{6}$/;
 const BOT = { pid: '000000000000', name: 'Chatbot', color: '#9be7ff', avatar: '🤖', role: 'bot' };
 

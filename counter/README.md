@@ -59,8 +59,8 @@ The Action redeploys by itself whenever `counter/` changes on `main`.
 - **AI Chatbot:** `/ask question` posts the question, and Chatbot answers it as a reply. To ask
   about a picture, type `/ask …` first, then add an image (🖼️, paste or drag): it waits above the
   box until you press Enter (see "Chatbot (/ask)" below).
-- **Leaderboards** (🏆): trivia points, plus best scores from Krillion, Moto X3M, Skyward,
-  Idle Miner and the Celeste game. The chat page reads them from the games' own saves in the
+- **Leaderboards** (🏆): trivia points, plus best scores from Krillion, Skyward, Idle Miner
+  and the Celeste game. The chat page reads them from the games' own saves in the
   same browser, so they're as trustworthy as a save file: fine for friends, easy to fake.
 - **Playing status:** `site.js` on each game page holds a small connection open for people with
   a chat profile, so their servers see "🎮 Playing Krillion". It can be turned off in Profile.

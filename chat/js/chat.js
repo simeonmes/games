@@ -33,7 +33,7 @@
   const P = { CHANNELS: 1, MESSAGES: 2, MEMBERS: 4, ROLES: 8, SERVER: 16 };
   const STATUS = { online: ['Online', 'on'], away: ['Away', 'away'], dnd: ['Do not disturb', 'dnd'] };
   // Game folders → names on the site, for "Playing …".
-  const GAME_NAMES = { 'rocket-league': 'Sideswipe', 'brawl-arena': 'Brawl Arena', 'mount-veil': 'Celeste', 'moto-x3m': 'Moto X3M', 'skyward': 'Skyward', 'idle-miner': 'Idle Miner', 'pack-rips': 'Pack Rips', 'krillion': 'Krillion', 'squint': 'Squint' };
+  const GAME_NAMES = { 'rocket-league': 'Sideswipe', 'brawl-arena': 'Brawl Arena', 'mount-veil': 'Celeste', 'skyward': 'Skyward', 'idle-miner': 'Idle Miner', 'pack-rips': 'Pack Rips', 'krillion': 'Krillion', 'squint': 'Squint' };
   const INVITE_GAMES = {
     squint: { name: 'Squint', thumb: '../squint/thumb.jpg', url: c => `../squint/index.html?room=${c}` },
     krillion: { name: 'Krillion', thumb: '../krillion/thumb.jpg', url: c => `../krillion/index.html?room=${c}` }
@@ -41,7 +41,6 @@
   const BOARDS = [
     ['trivia', 'Trivia', 'points'],
     ['krillion', 'Krillion', 'best dive'],
-    ['motox3m', 'Moto X3M', 'stars'],
     ['skyward', 'Skyward', 'metres climbed'],
     ['idleminer', 'Idle Miner', 'lifetime cash'],
     ['mountveil', 'Celeste', 'strawberries']
@@ -251,8 +250,6 @@
     const s = {};
     const kr = get('krillion.v1');
     if (kr) s.krillion = Math.max(kr.bestClassic || 0, kr.bestDaily || 0, kr.bestInfinite || 0, kr.bestNoillirk || 0);
-    const mx = get('motox3m-fan-v1');
-    if (mx && mx.levels) s.motox3m = Object.values(mx.levels).reduce((a, l) => a + ((l && l.stars) || 0), 0);
     const sk = get('skyward.save.v1');
     if (sk) s.skyward = Math.floor(sk.best || 0);
     const im = get('idleminer-fan-v1');

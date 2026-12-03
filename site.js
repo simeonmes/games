@@ -70,7 +70,7 @@
 // Turn it off in chat: Profile → "Show what game I'm playing".
 (function () {
   var SERVER = 'games-live.simeonmeseret18.workers.dev';
-  var m = location.pathname.match(/\/(rocket-league|brawl-arena|mount-veil|moto-x3m|skyward|idle-miner|pack-rips|krillion|squint)\//);
+  var m = location.pathname.match(/\/(rocket-league|brawl-arena|mount-veil|skyward|idle-miner|pack-rips|krillion|squint)\//);
   if (!m) return;
   var uid = null;
   try { uid = JSON.parse(localStorage.getItem('chat-uid') || 'null'); } catch (e) {}

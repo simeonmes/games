@@ -374,7 +374,7 @@ amy.user.send({ t: 'scores', s: { krillion: 4200, skyward: 87, fake: 5, motox3m:
 await wait(400);
 bobS.send({ t: 'lb' });
 m = await bobS.next(m => m.t === 'lb');
-ok(m && m.boards.krillion[0].score === 4200 && m.boards.krillion[0].name === 'Amy' && !m.boards.fake && !m.boards.motox3m.length, 'game scores reach the server leaderboard; junk is ignored');
+ok(m && m.boards.krillion[0].score === 4200 && m.boards.krillion[0].name === 'Amy' && !m.boards.fake && !m.boards.motox3m, 'game scores reach the server leaderboard; junk is ignored');
 ok(m.trivia[0].pid === amy.pid && m.trivia[0].score === 1, 'trivia points are on it too');
 await wait(700);
 amyS.send({ t: 'invite', ch: general, game: 'squint', code: '123456' });
