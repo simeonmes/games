@@ -2893,6 +2893,33 @@
     return r.body;
   }
 
+  // Messages from the feedback box (site.js), newest first. null means they couldn't be loaded.
+  const FB_QS = { games: 'Games to add', site: 'Site ideas', add: 'Ideas for the game', bug: 'Bug', other: 'Other' };
+  function renderFeedback(list) {
+    const body = $('modFeedback');
+    body.replaceChildren();
+    $('modFbCount').textContent = list ? `· ${list.length}` : '';
+    $('modFbClear').hidden = !(list && list.length);
+    $('modFbClear').onclick = () => { if (confirm('Delete all feedback? This can\'t be undone.')) refreshMod('fbclear'); };
+    if (!list) return emptyRow(body, "Couldn't load feedback. Try Refresh.", 5);
+    if (!list.length) return emptyRow(body, 'No feedback yet.', 5);
+    for (const f of list) {
+      const folder = (f.path.match(/\/([a-z0-9-]+)\/$/) || [])[1];
+      const page = GAME_NAMES[folder] || (folder === 'games' || f.path === '/' ? 'Main page' : f.path);
+      const tr = el('tr');
+      const text = el('td', 'rtext', f.text);
+      if (f.rating) text.prepend(el('span', 'fb-stars', '★'.repeat(f.rating) + '☆'.repeat(5 - f.rating) + ' '));
+      const when = el('td', '', fmtAgo(f.ts));
+      when.title = new Date(f.ts).toLocaleString();
+      const td = el('td');
+      const del = el('button', 'btn ghost', 'Delete');
+      del.addEventListener('click', () => refreshMod('fbdel', { id: f.id }));
+      td.append(del);
+      tr.append(when, el('td', '', page), el('td', '', FB_QS[f.q] || f.q), text, td);
+      body.append(tr);
+    }
+  }
+
   function renderMod(st) {
     $('modState').textContent = st.enabled ? 'on' : 'off';
     const tog = $('modToggle');
@@ -2913,6 +2940,7 @@
     atog.onclick = () => refreshMod('ask', { on: !st.ask });
 
     const srvName = code => { const s = st.servers.find(x => x.code === code); return s ? s.name : code; };
+    renderFeedback(st.feedback);
     const reps = $('modReports');
     reps.replaceChildren();
     $('modReportCount').textContent = `· ${st.reports.length}`;

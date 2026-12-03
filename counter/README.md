@@ -19,6 +19,11 @@ Files:
 - `filter.js`: the word and link filter. It runs on the server, so it can't be skipped.
 - `package.json`: the Anthropic SDK, for Chatbot's Claude answers. The deploy Action installs it.
 - `../site.js`: on every page; counts the view and holds a connection open while the page is open.
+- **Feedback box** (in `../site.js`): on the main page (in `<section id="site-feedback">`) and as a
+  "💬 Feedback" tab on every game page. People pick a question (what games to add, what to add to
+  this game, a bug…), write up to 500 characters, and on game pages can rate it 1–5 stars. It's
+  anonymous: no names, and the network is kept only as a daily-changing hash for the limits (one
+  message every 30 s, 20 a day per network). Read and delete it in chat's **Mod tools → Feedback**.
 - `../views/`: shows the view numbers. `../chat/`: the chat page.
 
 ## Setup (once)
