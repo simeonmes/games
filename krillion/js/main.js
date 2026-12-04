@@ -523,6 +523,12 @@ const MODES = {
   endless: { title: "The Endless Dive", desc: `Prompts never stop coming. Run out of air ${TANKS} times and you surface.` },
 };
 
+// A note on the home screen about a change. Once someone closes it, it stays closed on that device.
+// For a new note, change the key so everyone sees it once.
+const NOTICE_KEY = "krillion.notice.nopenalty";
+const NOTICE = "Due to complaints, I removed the time penalty for wrong answers. A wrong answer just doesn't count now, so keep guessing!";
+const noticeSeen = () => { try { return localStorage.getItem(NOTICE_KEY) === "1"; } catch (e) { return false; } };
+
 function home() {
   clearTimers();
   game = null; curRound = null; onQuit = null;
@@ -545,6 +551,10 @@ function home() {
       <div class="mode-title" id="modeTitle">${MODES[mode].title}</div>
       <p class="mode-desc" id="modeDesc">${MODES[mode].desc}</p>
     </div>
+    ${noticeSeen() ? "" : `<div class="notice" id="notice" role="status">
+      <b>Update</b><span>${NOTICE}</span>
+      <button class="notice-x" id="noticeX" aria-label="Close this message">✕</button>
+    </div>`}
     <div class="spacer"></div>
     <div class="actions">
       <div class="seg2" role="tablist">
@@ -578,6 +588,11 @@ function home() {
     else startSolo("daily");
   });
   $("#how").addEventListener("click", () => { Sound.play("tap"); howTo(); });
+  if ($("#noticeX")) $("#noticeX").addEventListener("click", () => {
+    Sound.play("tap");
+    try { localStorage.setItem(NOTICE_KEY, "1"); } catch (e) {}
+    $("#notice").remove();
+  });
   $("#begin").focus({ preventScroll: true });
   if (!save.seenHelp) { save.seenHelp = true; persist(); howTo(); }
 }
