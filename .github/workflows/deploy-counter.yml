@@ -9,6 +9,10 @@ on:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    env:
+      # Optional: the TURN key that voice and video calls need (see counter/README.md).
+      TURN_KEY_ID: ${{ secrets.TURN_KEY_ID }}
+      TURN_KEY_API_TOKEN: ${{ secrets.TURN_KEY_API_TOKEN }}
     steps:
       - uses: actions/checkout@v4
       - name: Install packages (the Claude SDK for /ask)
@@ -28,3 +32,13 @@ jobs:
           CHAT_ADMIN_KEY: ${{ secrets.CHAT_ADMIN_KEY }}
           CHAT_SPOKES_KEY: ${{ secrets.CHAT_SPOKES_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      # Separate from the step above so the deploy still works before the TURN key is set up.
+      - name: TURN key for voice and video calls (only once its secrets are set)
+        if: env.TURN_KEY_ID != '' && env.TURN_KEY_API_TOKEN != ''
+        working-directory: counter
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          echo "$TURN_KEY_ID" | npx --yes wrangler@4.151.3 secret put TURN_KEY_ID
+          echo "$TURN_KEY_API_TOKEN" | npx --yes wrangler@4.151.3 secret put TURN_KEY_API_TOKEN

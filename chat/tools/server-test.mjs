@@ -79,8 +79,10 @@ ok(m && m.list.some(s => s.code === code && s.name === 'Amy Hangout'), 'her serv
 const amyS = amy.srv(code);
 let h = await amyS.hello();
 ok(h.t === 'hello' && h.me.role === 'owner' && h.srv.name === 'Amy Hangout' && h.srv.icon === '🎸', 'she is the owner');
-ok(h.channels.length === 1 && h.channels[0].name === 'general', 'it starts with #general');
+ok(h.channels.length === 2 && h.channels[0].name === 'general' && !h.channels[0].voice, 'it starts with #general');
+ok(h.channels[1].name === 'lounge' && h.channels[1].voice, 'and a voice channel, lounge');
 const general = h.channels[0].id;
+const lounge = h.channels[1].id;
 
 const bob = await person('Bob');
 let bobS = bob.srv(code);
@@ -177,7 +179,7 @@ await wait(200);
 amyS.inbox = amyS.inbox.filter(m => m.t !== 'channels');
 amyS.send({ t: 'chan-move', ch: memes, dir: -1 });
 m = await amyS.next(m => m.t === 'channels');
-ok(m && m.channels[0].id === memes, 'channels can be reordered');
+ok(m && m.channels.findIndex(c => c.id === memes) < m.channels.findIndex(c => c.id === lounge), 'channels can be reordered');
 amyS.send({ t: 'slow', ch: general, secs: 5 });
 m = await amyS.next(m => m.t === 'channels');
 ok(m && m.channels.find(c => c.id === general).slow === 5, 'slow mode is per channel');
@@ -480,6 +482,137 @@ amyG.send({ t: 'leave' });
 ok((await amy.user.next(m => m.t === 'servers' && !m.list.some(s => s.code === gcode))), 'when the last person leaves, the group is deleted');
 amy.user.send({ t: 'friend-remove', pid: bob.pid });
 ok((await bob.user.next(m => m.t === 'friends' && !m.friends.length)), 'unfriending removes it on both sides');
+
+console.log('Voice channels');
+{
+  const vo = await person('Vera');
+  r = await post('/chat/create', { uid: vo.uid, name: 'Voice Test', icon: '🎧' });
+  const vcode = r.data.code;
+  const veraS = vo.srv(vcode);
+  let vh = await veraS.hello();
+  const vlounge = vh.channels.find(c => c.voice).id;
+  const vgen = vh.channels.find(c => !c.voice).id;
+  ok(vh.voice === true && typeof vh.vc === 'object' && !Object.keys(vh.vc).length, 'hello says calls are on and nobody is in voice');
+  const wes = await person('Wes');
+  const wesS = wes.srv(vcode, true);
+  await wesS.hello();
+
+  veraS.send({ t: 'say', ch: vlounge, text: 'hello?' });
+  ok(!(await wesS.next(m => m.t === 'msg' && m.m.kind === 'text', 400)), "voice channels don't take messages");
+  veraS.send({ t: 'vc-join', ch: vgen, mic: true });
+  ok(!(await veraS.next(m => m.t === 'vc-joined', 400)), "text channels can't be joined as calls");
+
+  veraS.send({ t: 'vc-join', ch: vlounge, mic: true });
+  m = await veraS.next(m => m.t === 'vc-joined');
+  ok(m && m.ch === vlounge && /^[0-9a-f]{12}$/.test(m.sid) && m.peers.length === 0 && Array.isArray(m.ice) && m.relay === false, 'Vera joins the lounge: an id for her tab, nobody else there yet');
+  const veraSid = m.sid;
+  m = await wesS.next(m => m.t === 'vc' && m.ch === vlounge);
+  ok(m && m.users.length === 1 && m.users[0].pid === vo.pid && m.users[0].mic === true && !('ip' in m.users[0]), 'Wes sees who is in the lounge (no IP hash)');
+
+  wesS.send({ t: 'vc-join', ch: vlounge, mic: false });
+  m = await wesS.next(m => m.t === 'vc-joined');
+  ok(m && m.peers.length === 1 && m.peers[0] === veraSid, 'Wes joins and is told to connect to Vera');
+  const wesSid = m.sid;
+  m = await veraS.next(m => m.t === 'vc' && m.users.length === 2);
+  ok(m && m.users.find(u => u.sid === wesSid).mic === false, 'Vera sees Wes join, muted');
+
+  const offer = { sdp: { type: 'offer', sdp: 'v=0 ' + 'x'.repeat(5000) } };
+  wesS.send({ t: 'vc-sig', to: veraSid, data: offer });
+  m = await veraS.next(m => m.t === 'vc-sig');
+  ok(m && m.from === wesSid && m.data.sdp.sdp === offer.sdp.sdp, 'call setup messages are passed on, even long ones');
+  wesS.send({ t: 'say', ch: vgen, text: 'x'.repeat(5000) });
+  ok(!(await veraS.next(m => m.t === 'msg' && m.m.kind === 'text', 400)), 'but other messages keep the usual size limit');
+  wesS.send({ t: 'vc-sig', to: 'nobody', data: offer });
+  ok(!(await veraS.next(m => m.t === 'vc-sig', 300)), 'messages to someone not in the call go nowhere');
+
+  wesS.send({ t: 'vc-state', mic: true, cam: true, scr: false, deaf: false });
+  m = await veraS.next(m => m.t === 'vc' && m.users.some(u => u.sid === wesSid && u.cam));
+  ok(m && m.users.find(u => u.sid === wesSid).mic === true, 'turning on the mic and camera shows for everyone');
+
+  // A second tab: joining there ends the call in the first.
+  const wes2 = wes.srv(vcode);
+  await wes2.hello();
+  wes2.send({ t: 'vc-join', ch: vlounge, mic: true });
+  ok((await wesS.next(m => m.t === 'vc-end'))?.reason === 'moved', 'joining from another tab ends the call in the first');
+  m = await wes2.next(m => m.t === 'vc-joined');
+  ok(m && m.peers.length === 1, 'and the new tab takes its place');
+  const wes2Sid = m.sid;
+
+  // Leaving with the wrong channel does nothing; leaving properly takes you out.
+  wes2.send({ t: 'vc-leave', ch: vgen });
+  ok(!(await wes2.next(m => m.t === 'vc-end', 300)), "a leave for a different channel doesn't end the call");
+
+  // Mods: server mute shows on the tile, and they can disconnect people.
+  veraS.send({ t: 'mute', pid: wes.pid, mins: 5 });
+  m = await veraS.next(m => m.t === 'vc' && m.users.some(u => u.pid === wes.pid && u.sm > Date.now()));
+  ok(m, 'a muted person shows as muted in the call');
+  veraS.send({ t: 'unmute', pid: wes.pid });
+  await veraS.next(m => m.t === 'vc' && m.users.some(u => u.pid === wes.pid && !u.sm));
+  wesS.send({ t: 'vc-kick', pid: vo.pid });
+  ok(!(await veraS.next(m => m.t === 'vc-end', 300)), "members can't disconnect the owner");
+  veraS.send({ t: 'vc-kick', pid: wes.pid });
+  ok((await wes2.next(m => m.t === 'vc-end'))?.reason === 'kicked', 'the owner disconnects Wes from voice');
+  m = await veraS.next(m => m.t === 'vc' && m.users.length === 1);
+  ok(m, 'and he leaves the list');
+
+  // Closing the tab leaves the call.
+  wes2.send({ t: 'vc-join', ch: vlounge, mic: true });
+  await wes2.next(m => m.t === 'vc-joined');
+  await veraS.next(m => m.t === 'vc' && m.users.length === 2);
+  wes2.close();
+  ok(await veraS.next(m => m.t === 'vc' && m.users.length === 1), 'closing the tab leaves the call');
+
+  // Private voice channels: losing access takes you out.
+  veraS.send({ t: 'role-new', name: 'VIP', perms: 0 });
+  const vip = (await veraS.next(m => m.t === 'role-made')).id;
+  veraS.send({ t: 'role-set', pid: wes.pid, id: vip, on: true });
+  await wait(200);
+  wesS.send({ t: 'vc-join', ch: vlounge, mic: true });
+  await wesS.next(m => m.t === 'vc-joined');
+  veraS.send({ t: 'chan-edit', ch: vlounge, private: true, roles: [vip] });
+  ok(!(await wesS.next(m => m.t === 'vc-end', 400)), 'making it private keeps people who have the role');
+  veraS.send({ t: 'role-set', pid: wes.pid, id: vip, on: false });
+  ok((await wesS.next(m => m.t === 'vc-end'))?.reason === 'gone', "taking the role away takes them out of the call");
+
+  // Six people at most.
+  veraS.send({ t: 'chan-edit', ch: vlounge, private: false, roles: [] });
+  await wait(200);
+  const crowd = [];
+  for (let i = 0; i < 5; i++) {
+    const p = await person('Crowd' + i);
+    const s2 = p.srv(vcode, true);
+    await s2.hello();
+    s2.send({ t: 'vc-join', ch: vlounge, mic: true });
+    crowd.push(await s2.next(m => m.t === 'vc-joined'));
+    crowd[i].s = s2;
+  }
+  ok(crowd.every(Boolean) && crowd[4].peers.length === 5, 'six people fit in a call');
+  wesS.send({ t: 'vc-join', ch: vlounge, mic: true });
+  ok((await wesS.next(m => m.t === 'notice' && m.key === 'vcfull'))?.n === 6, 'the seventh is told the call is full');
+
+  // Deleting the channel ends the call; the last text channel can't be deleted.
+  veraS.send({ t: 'chan-del', ch: vlounge });
+  ok((await crowd[0].s.next(m => m.t === 'vc-end'))?.reason === 'gone', 'deleting a voice channel ends its call');
+  await wait(200);
+  veraS.inbox = veraS.inbox.filter(m => m.t !== 'channels');
+  veraS.send({ t: 'chan-del', ch: vgen });
+  ok(!(await veraS.next(m => m.t === 'channels', 400)), "the last text channel can't be deleted");
+
+  // The site switch.
+  veraS.send({ t: 'chan-new', name: 'talk', voice: true });
+  const talk = (await veraS.next(m => m.t === 'chan-made')).ch;
+  veraS.send({ t: 'vc-join', ch: talk, mic: true });
+  await veraS.next(m => m.t === 'vc-joined');
+  r = await post('/chat/admin', { key: KEY, action: 'voice', on: false });
+  ok(r.data.voice === false && r.data.voiceReady === true, 'site mods can turn calls off');
+  ok(await veraS.next(m => m.t === 'vc-end' && m.reason === 'off' && m.ch === talk), 'which ends every call');
+  veraS.send({ t: 'vc-join', ch: talk, mic: true });
+  ok(await veraS.next(m => m.t === 'notice' && m.key === 'vcoff'), 'and nobody can start one');
+  r = await post('/chat/admin', { key: KEY, action: 'voice', on: true });
+  ok(r.data.voice === true, 'and turn them back on');
+  for (const c of crowd) c.s.close();
+  veraS.close(); wesS.close();
+}
 
 console.log('Deleting a server');
 amyS.send({ t: 'srv-del' });

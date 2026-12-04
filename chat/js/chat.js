@@ -118,7 +118,10 @@
     mutedSrv: new Set(load('chat-muted', [])),
     collapsed: new Set(load('chat-collapsed', [])),
     lb: null,
-    lbTab: 'trivia'
+    lbTab: 'trivia',
+    call: null,                       // the call you're in: { code, ch, sid, call (voice.js), users, joining }
+    vcMuted: new Set(load('chat-vc-muted', [])), // people you muted for yourself in calls
+    callFocus: null                   // the tile shown big in the call view
   };
 
   function sock() { return { ws: null, ready: false, retries: 0, timer: 0, ping: 0, refused: false }; }
@@ -127,7 +130,8 @@
     const srv = Object.assign(sock(), {
       code, name: name || code, icon: icon || '', kind: kind || 'server', joining: false, viewOnly: false,
       info: null, me: null, channels: [], cats: [], roles: [], members: new Map(), reads: {}, mentions: {},
-      muted: 0, images: true, problem: null, trivia: null
+      muted: 0, images: true, problem: null, trivia: null,
+      voice: false, vc: {}            // calls switched on; voice channel id → who's in it
     });
     srv.reconnect = () => connectServer(srv);
     srv.onDown = () => { if (isView(srv)) { renderStatus(); updateComposer(); } };
@@ -434,6 +438,7 @@
     const srv = S.servers.get(code);
     if (!srv) return;
     closeSock(srv);
+    if (S.call && S.call.code === code) endCall();
     S.servers.delete(code);
     for (const k of [...S.typing.keys()]) if (k.startsWith(code + ':')) S.typing.delete(k);
     if (S.view.kind === 'srv' && S.view.code === code) goHome();
@@ -463,9 +468,18 @@
         srv.muted = m.muted || 0;
         srv.images = m.images !== false;
         srv.trivia = m.trivia;
+        srv.voice = !!m.voice;
+        srv.vc = m.vc || {};
+        // Back after the connection dropped: the server took us out of the call, so join again.
+        if (S.call && S.call.code === srv.code) {
+          const vch = srv.channels.find(c => c.id === S.call.ch && c.voice);
+          endCall();
+          if (vch && srv.voice) joinVoice(srv, vch);
+        }
         renderRail();
         renderSide();
         renderTitle();
+        renderVoicePanel();
         if ($('shareDlg').open) renderShare();
         if (S.pendingGo === srv.code) {
           S.pendingGo = null;
@@ -633,8 +647,43 @@
       case 'chan-made':
         if (isView(srv)) go(srv.code, m.ch);
         break;
+      case 'vc': {
+        if (m.users.length) srv.vc[m.ch] = m.users; else delete srv.vc[m.ch];
+        if (inCall(srv, m.ch)) {
+          const c = S.call;
+          if (c.call) {
+            // A sound when someone comes into or leaves your call.
+            const had = new Set(c.users.map(u => u.sid)), now = new Set(m.users.map(u => u.sid));
+            if (m.users.some(u => !had.has(u.sid) && u.sid !== c.sid)) blip(true);
+            else if (c.users.some(u => !now.has(u.sid) && u.sid !== c.sid)) blip(false);
+            c.call.sync(m.users);
+          }
+          c.users = m.users;
+        }
+        renderVoice();
+        break;
+      }
+      case 'vc-joined':
+        startCall(srv, m);
+        break;
+      case 'vc-sig':
+        if (S.call && S.call.code === srv.code && S.call.call) S.call.call.signal(m.from, m.data);
+        break;
+      case 'vc-end':
+        if (inCall(srv, m.ch)) {
+          endCall();
+          blip(false);
+          const why = { kicked: 'A moderator disconnected you from voice.', moved: 'You joined the call in another tab.', gone: "You can't be in that voice channel anymore.", off: 'Calls were turned off by the site mods.' }[m.reason];
+          if (why) toast(why);
+        }
+        break;
+      case 'voice':
+        srv.voice = !!m.on;
+        renderVoice();
+        break;
       case 'notice':
-        if (isView(srv)) onNotice(m, srv);
+        if (isView(srv) || /^vc/.test(m.key)) onNotice(m, srv);
+        if (/^vc/.test(m.key) && S.call && S.call.code === srv.code && S.call.joining) endCall();
         break;
       case 'refused':
         onRefused(m, srv);
@@ -642,9 +691,332 @@
     }
   }
 
+  // ---------- voice channels and calls (the connections themselves are in voice.js) ----------
+  const VC_PREFS = load('chat-vc', { mute: false, deaf: false }); // your mute and deafen, kept between calls
+  const VC_SIZE = 6;
+  const vcUsers = (srv, chId) => (srv && srv.vc && srv.vc[chId]) || [];
+  const inCall = (srv, chId) => !!(srv && S.call && S.call.code === srv.code && (chId == null || S.call.ch === chId));
+  const callSrv = () => S.call ? S.servers.get(S.call.code) : null;
+  const callUser = sid => S.call ? S.call.users.find(u => u.sid === sid) : null;
+  const smOn = u => !!u && u.sm > Date.now();
+  // Not heard or seen: people a server mod muted, and people you blocked. "Mute for me" only silences.
+  const hiddenInCall = u => !u || smOn(u) || S.blocked.has(u.pid);
+  const silenced = sid => { const u = callUser(sid); return hiddenInCall(u) || S.vcMuted.has(u.pid); };
+  const viewingVoice = () => { const ch = curChannel(); return !!(ch && ch.voice); };
+
+  // A short rising tone when someone joins your call, a falling one when they leave.
+  function blip(up) {
+    if (!S.notify.sound) return;
+    try {
+      audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+      const t = audio.currentTime, o = audio.createOscillator(), g = audio.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(up ? 520 : 700, t);
+      o.frequency.exponentialRampToValueAtTime(up ? 780 : 440, t + 0.14);
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(0.08, t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.2);
+      o.connect(g).connect(audio.destination);
+      o.start(t);
+      o.stop(t + 0.22);
+    } catch (e) {}
+  }
+
+  async function joinVoice(srv, ch) {
+    if (inCall(srv, ch.id)) return;
+    if (!window.ChatVoice || !ChatVoice.supported()) return toast("This browser can't make calls. Try an up-to-date Chrome, Edge, Firefox or Safari.");
+    if (!srv.voice) return toast('Calls are turned off right now.');
+    if (S.call) leaveVoice(true);
+    const c = S.call = { code: srv.code, ch: ch.id, sid: null, call: null, users: [], joining: true, mic: null };
+    renderVoice();
+    let mic = null;
+    try { mic = await ChatVoice.getMic(); }
+    catch (e) { toast("Your microphone is blocked or missing, so you can listen but not talk. Allow it from the browser's address bar to talk."); }
+    if (S.call !== c) { if (mic) mic.stop(); return; } // left (or switched) while the browser was asking
+    c.mic = mic;
+    if (!sendTo(srv, { t: 'vc-join', ch: ch.id, mic: !!mic && !VC_PREFS.mute && !VC_PREFS.deaf })) {
+      endCall();
+      toast('Not connected to the server. Try again in a moment.');
+    }
+  }
+
+  // The server let us in: connect to everyone already in the channel.
+  function startCall(srv, m) {
+    const c = S.call;
+    if (!c || c.code !== srv.code || c.ch !== m.ch || c.call) { sendTo(srv, { t: 'vc-leave', ch: m.ch }); return; }
+    c.joining = false;
+    c.sid = m.sid;
+    const call = c.call = new ChatVoice.Call({
+      sid: m.sid, ice: m.ice, relay: m.relay,
+      send: (to, data) => sendTo(srv, { t: 'vc-sig', to, data }),
+      onChange: () => renderVoice(),
+      onSpeaking: showTalking
+    });
+    call.silenced = silenced;
+    call.onEnded = () => { sendVoiceState(); renderVoice(); }; // the browser's own "Stop sharing"
+    call.start(c.mic, m.peers);
+    c.mic = null;
+    if (VC_PREFS.deaf) call.setDeaf(true);
+    if (VC_PREFS.mute || VC_PREFS.deaf) call.setMic(false);
+    // Server mutes run out by themselves, so look again every few seconds.
+    c.tick = setInterval(() => { call.applyAudioAll(); renderVoice(); }, 5000);
+    if (!c.users.length) c.users = vcUsers(srv, c.ch);
+    blip(true);
+    renderVoice();
+  }
+
+  function sendVoiceState() {
+    const c = S.call;
+    if (!c || !c.call) return;
+    const l = c.call.local;
+    sendTo(callSrv(), { t: 'vc-state', mic: c.call.micOn, cam: !!l.cam, scr: !!l.scr, deaf: c.call.deaf });
+  }
+
+  function leaveVoice(quiet) {
+    const c = S.call;
+    if (!c) return;
+    const srv = callSrv();
+    if (srv) sendTo(srv, { t: 'vc-leave', ch: c.ch });
+    endCall();
+    if (!quiet) blip(false);
+  }
+
+  // Hangs up here, without telling the server (it already knows, or will when we leave).
+  function endCall() {
+    const c = S.call;
+    if (!c) return;
+    clearInterval(c.tick);
+    if (c.call) c.call.leave();
+    if (c.mic) c.mic.stop();
+    S.call = null;
+    S.callFocus = null;
+    renderVoice();
+  }
+
+  async function voiceButton(what) {
+    if (what === 'leave') return leaveVoice();
+    const c = S.call;
+    if (!c || !c.call) return;
+    const call = c.call;
+    try {
+      if (what === 'mic') {
+        if (!call.local.mic) {
+          // Listening only so far: ask for the microphone again.
+          let mic;
+          try { mic = await ChatVoice.getMic(); }
+          catch (e) { toast("Your microphone is blocked or missing. Allow it from the browser's address bar, then try again."); return; }
+          if (S.call !== c) { mic.stop(); return; }
+          call.useMic(mic);
+          call.setDeaf(false);
+        } else if (call.deaf) {
+          call.setDeaf(false);
+          call.setMic(true);
+        } else {
+          call.setMic(!call.micOn);
+        }
+        VC_PREFS.mute = !call.micOn;
+        VC_PREFS.deaf = call.deaf;
+      } else if (what === 'deaf') {
+        const on = !call.deaf;
+        call.setDeaf(on);
+        // Deafening mutes you too; undeafening puts your mic back how it was.
+        call.setMic(!on && !VC_PREFS.mute);
+        VC_PREFS.deaf = on;
+      } else if (what === 'cam') {
+        await call.setCam(!call.local.cam);
+      } else if (what === 'scr') {
+        await call.setScreen(!call.local.scr);
+        if (call.local.scr) S.callFocus = c.sid + ':scr';
+      }
+    } catch (e) {
+      if (what === 'cam') toast("Couldn't start your camera. Allow it from the browser's address bar, and check no other app is using it.");
+      else if (what === 'scr') toast(e && e.name === 'NotAllowedError' ? 'Screen sharing was cancelled.' : "Couldn't share your screen.");
+    }
+    save('chat-vc', VC_PREFS);
+    sendVoiceState();
+    renderVoice();
+  }
+  document.querySelectorAll('[data-vc]').forEach(b => b.addEventListener('click', () => voiceButton(b.dataset.vc)));
+  $('vpInfo').addEventListener('click', () => { if (S.call) go(S.call.code, S.call.ch); });
+
+  // Everything that shows calls: the sidebar lists, the voice panel and the call view.
+  function renderVoice() {
+    const srv = cur();
+    if (srv && !isGroup(srv)) renderChannels(srv);
+    renderVoicePanel();
+    if (viewingVoice()) { renderCallView(); renderHead(); }
+  }
+
+  function showTalking(talking) {
+    for (const e of document.querySelectorAll('[data-vsid]')) e.classList.toggle('talking', talking.has(e.dataset.vsid));
+  }
+
+  // Who's in a voice channel, under it in the sidebar.
+  function vcList(srv, ch) {
+    const users = inCall(srv, ch.id) && S.call.users.length ? S.call.users : vcUsers(srv, ch.id);
+    if (!users.length) return null;
+    const talking = S.call && S.call.call ? S.call.call.talking : new Set();
+    const box = el('div', 'vc-users');
+    for (const u of users) {
+      const b = el('button', 'vc-user' + (talking.has(u.sid) ? ' talking' : ''));
+      b.dataset.vsid = u.sid;
+      b.append(avatarEl(u, 'xs'), el('span', 'nm', u.name));
+      if (u.scr) b.append(el('span', 'vc-ico', '🖥️'));
+      if (u.cam) b.append(el('span', 'vc-ico', '📷'));
+      if (u.deaf) b.append(el('span', 'vc-ico', '🙉'));
+      else if (!u.mic || smOn(u)) b.append(el('span', 'vc-ico', '🔇'));
+      b.addEventListener('click', e => { e.stopPropagation(); openUserMenu(e.currentTarget, srv.members.get(u.pid) || u); });
+      box.append(b);
+    }
+    return box;
+  }
+
+  function renderVoicePanel() {
+    const c = S.call;
+    $('voicePanel').hidden = !c;
+    if (!c) return;
+    const srv = callSrv();
+    const ch = srv && srv.channels.find(x => x.id === c.ch);
+    const call = c.call;
+    const waiting = !call || [...call.peers.values()].some(p => p.state !== 'connected');
+    const st = $('vpState');
+    st.textContent = c.joining ? 'Joining…' : waiting ? 'Connecting…' : 'Voice connected';
+    st.classList.toggle('wait', waiting);
+    $('vpWhere').textContent = `🔊 ${ch ? ch.name : '…'} / ${srv ? srv.name : ''}`;
+    for (const b of document.querySelectorAll('[data-vc]')) {
+      const k = b.dataset.vc;
+      b.disabled = !call && k !== 'leave';
+      if (k === 'mic') {
+        const off = !call || !call.micOn;
+        b.classList.toggle('off', off);
+        b.title = call && !call.local.mic ? 'Turn on your microphone' : off ? 'Unmute' : 'Mute';
+      } else if (k === 'deaf') {
+        const on = !!call && call.deaf;
+        b.classList.toggle('off', on);
+        b.title = on ? 'Undeafen' : 'Deafen: hear nobody';
+      } else if (k === 'cam') {
+        const on = !!call && !!call.local.cam;
+        b.classList.toggle('on', on);
+        b.title = on ? 'Turn your camera off' : 'Turn your camera on';
+      } else if (k === 'scr') {
+        const on = !!call && !!call.local.scr;
+        b.classList.toggle('on', on);
+        b.hidden = !ChatVoice.canShare();
+        b.title = on ? 'Stop sharing your screen' : 'Share your screen';
+      }
+    }
+  }
+
+  // The call view: a tile for each person (their camera, or their picture), and one for each
+  // screen share. Tiles are kept between redraws so videos keep playing.
+  const tiles = new Map(); // key → { el, video, over }
+  function clearTiles() { for (const t of tiles.values()) t.el.remove(); tiles.clear(); }
+
+  function renderCallView() {
+    const srv = cur(), ch = curChannel();
+    if (!srv || !ch) return;
+    const c = S.call;
+    const mine = inCall(srv, ch.id) && !!c.call;
+    $('callBar').hidden = !mine;
+    $('callJoin').hidden = mine;
+    $('callGrid').hidden = !mine;
+    if (!mine) {
+      clearTiles();
+      const users = vcUsers(srv, ch.id);
+      const box = $('callJoin');
+      box.replaceChildren(el('div', 'empty-ico', '🔊'), el('h2', '', ch.name));
+      if (users.length) {
+        const who = el('div', 'who');
+        for (const u of users) { const a = avatarEl(u, ''); a.title = u.name; who.append(a); }
+        box.append(who, el('p', 'sub', users.length === 1 ? `${users[0].name} is here.` : `${users.length} people are here.`));
+      } else {
+        box.append(el('p', 'sub', 'Nobody is here yet.'));
+      }
+      if (inCall(srv, ch.id)) box.append(el('p', '', 'Joining…'));
+      else if (!srv.voice) box.append(el('p', 'sub', 'Calls are turned off right now.'));
+      else if (users.length >= VC_SIZE && myRole(srv) !== 'admin') box.append(el('p', 'sub', `This call is full (${VC_SIZE} people).`));
+      else if (!srv.members.has(S.me && S.me.pid) && myRole(srv) !== 'admin') box.append(el('p', 'sub', 'Only members of this server can join calls.'));
+      else {
+        const b = el('button', 'btn', S.call ? 'Switch to this call' : 'Join voice');
+        b.addEventListener('click', () => joinVoice(srv, ch));
+        box.append(b, el('p', 'sub', 'Your microphone turns on when you join. Your camera stays off until you turn it on.'));
+      }
+      return;
+    }
+
+    const call = c.call;
+    const users = c.users.length ? c.users : [{ sid: c.sid, pid: S.me.pid, name: S.me.name, color: S.me.color, avatar: S.me.avatar }];
+    const want = [];
+    for (const u of users) {
+      const me = u.sid === c.sid;
+      if (me ? call.local.scr : u.scr && !hiddenInCall(u)) want.push({ key: u.sid + ':scr', u, me, scr: true });
+    }
+    for (const u of users) want.push({ key: u.sid, u, me: u.sid === c.sid, scr: false });
+    const keep = new Set(want.map(w => w.key));
+    for (const [k, t] of tiles) if (!keep.has(k)) { t.el.remove(); tiles.delete(k); }
+    if (S.callFocus && !keep.has(S.callFocus)) S.callFocus = null;
+
+    const grid = $('callGrid');
+    for (const w of want) {
+      let t = tiles.get(w.key);
+      if (!t) {
+        t = { el: el('div', 'tile' + (w.scr ? ' screen' : '')), video: document.createElement('video'), over: el('div', 'tile-over') };
+        // Pictures only: everyone's sound plays from voice.js.
+        t.video.autoplay = true;
+        t.video.playsInline = true;
+        t.video.muted = true;
+        t.el.append(t.video, t.over);
+        if (!w.scr) t.el.dataset.vsid = w.u.sid;
+        const key = w.key;
+        t.el.addEventListener('click', () => { S.callFocus = S.callFocus === key ? null : key; renderCallView(); });
+        tiles.set(w.key, t);
+      }
+      const u = w.u;
+      const blockedHere = !w.me && hiddenInCall(u);
+      const camOn = w.me ? !!call.local.cam : u.cam;
+      const stream = blockedHere ? null : w.scr ? call.video(u.sid, ChatVoice.SCR) : camOn ? call.video(u.sid, ChatVoice.CAM) : null;
+      if (t.video.srcObject !== stream) t.video.srcObject = stream;
+      t.video.hidden = !stream;
+      t.video.classList.toggle('mirror', w.me && !w.scr);
+      t.el.classList.toggle('focus', S.callFocus === w.key);
+      t.el.classList.toggle('talking', !w.scr && call.talking.has(u.sid));
+
+      const parts = [];
+      if (!stream) parts.push(avatarEl(u, 'huge'));
+      const name = el('div', 'tile-name');
+      const micOff = w.me ? !call.micOn : !u.mic;
+      const deaf = w.me ? call.deaf : u.deaf;
+      if (!w.scr && deaf) name.append(el('span', '', '🙉'));
+      else if (!w.scr && (micOff || smOn(u))) name.append(el('span', '', '🔇'));
+      name.append(document.createTextNode(w.scr ? `🖥️ ${w.me ? 'Your' : u.name + "'s"} screen` : u.name + (w.me ? ' (you)' : '')));
+      parts.push(name);
+      let note = '';
+      if (!w.me) {
+        const st = call.peerState(u.sid);
+        if (S.blocked.has(u.pid)) note = 'Blocked';
+        else if (smOn(u)) note = 'Muted by a mod';
+        else if (st === 'failed') note = 'Connection problem';
+        else if (st !== 'connected') note = 'Connecting…';
+        else if (!w.scr && S.vcMuted.has(u.pid)) note = 'Muted for you';
+      }
+      if (note) parts.push(el('div', 'tile-note', note));
+      t.over.replaceChildren(...parts);
+    }
+    // Put tiles in order, only moving them when it changed (moving a video can pause it).
+    const order = want.map(w => tiles.get(w.key).el);
+    if (order.some((e, i) => grid.children[i] !== e) || grid.children.length !== order.length) {
+      for (const e of order) grid.append(e);
+      for (const e of order) { const v = e.querySelector('video'); if (v.srcObject && v.paused) v.play().catch(() => {}); }
+    }
+    grid.classList.toggle('focused', !!S.callFocus);
+    grid.classList.toggle('solo', want.length === 1);
+  }
+
   function pickChannel(srv) {
     const saved = load('chat-ch-' + srv.code, null);
-    return srv.channels.some(c => c.id === saved) ? saved : (orderedChannels(srv)[0] || {}).id;
+    const list = orderedChannels(srv);
+    const ch = list.find(c => c.id === saved);
+    return ch && !ch.voice ? saved : (list.find(c => !c.voice) || list[0] || {}).id;
   }
 
   // Channels in sidebar order: ones without a category first, then each category in turn.
@@ -697,6 +1069,10 @@
       groupsize: () => 'Pick 1 to 9 friends for a group DM.',
       toomanygroups: () => 'That would be more than 20 group DMs for someone. They need to leave one first.',
       groupsite: () => 'There are too many group DMs on the site right now. Try again later.',
+      vcmember: () => 'Only members of this server can join calls.',
+      vcoff: () => 'Calls are turned off right now.',
+      vcsetup: () => "Calls aren't set up on the chat server yet, so they can't start.",
+      vcfull: () => `That call is full (${m.n || VC_SIZE} people).`,
       muted: () => m.auto
         ? `Whoa, that's a lot of messages. You're muted until ${fmtTime(m.until)}.`
         : `You're muted until ${fmtTime(m.until)}.`
@@ -801,7 +1177,7 @@
   }
 
   function requestHistory(around) {
-    if (!S.view.ch) return;
+    if (!S.view.ch || viewingVoice()) return;
     S.list = [];
     S.more = S.newer = false;
     S.atEnd = true;
@@ -943,7 +1319,12 @@
     const welcome = home && !S.view.dm && !S.view.friends && !S.order.length && !S.dms.size && !!S.me;
     $('welcome').hidden = !welcome;
     $('friendsView').hidden = !(home && S.view.friends);
-    $('log').hidden = welcome || (home && S.view.friends);
+    const voice = viewingVoice();
+    $('callView').hidden = !voice;
+    $('typing').hidden = voice;
+    $('log').hidden = welcome || (home && S.view.friends) || voice;
+    if (voice) renderCallView(); else clearTiles();
+    renderVoicePanel();
     if (home && S.view.friends) renderFriends();
     else if (home && !S.view.dm && !welcome) {
       showEmptyLog(S.dms.size || groups().length ? 'Pick a conversation on the left.' : "No DMs yet. Click someone's name in a server and choose Message, or add friends.", 'Direct messages');
@@ -990,7 +1371,7 @@
 
   function chanButton(srv, ch) {
     const b = el('button', 'chan' + (S.view.ch === ch.id ? ' on' : '') + (chUnread(srv, ch) ? ' unread' : ''));
-    b.append(el('span', 'hash', ch.readonly ? '📢' : '#'), el('span', 'nm', ch.name));
+    b.append(el('span', 'hash' + (ch.voice ? ' vc' : ''), ch.voice ? '🔊' : ch.readonly ? '📢' : '#'), el('span', 'nm', ch.name));
     if (ch.private) { const lock = el('span', 'lock', '🔒'); lock.title = 'Private channel'; b.append(lock); }
     const n = srv.mentions[ch.id];
     if (n && !S.mutedSrv.has(srv.code)) b.append(el('span', 'count', String(n)));
@@ -1000,15 +1381,25 @@
       g.addEventListener('click', e => { e.stopPropagation(); openChannel(ch); });
       b.append(g);
     }
-    b.addEventListener('click', () => go(srv.code, ch.id));
+    // A voice channel: clicking opens the call and joins it.
+    b.addEventListener('click', () => {
+      go(srv.code, ch.id);
+      if (ch.voice && srv.ready && srv.voice && !S.call && vcUsers(srv, ch.id).length < VC_SIZE) joinVoice(srv, ch);
+    });
     return b;
+  }
+  // A channel's button, and for a voice channel, who's in it.
+  function chanEls(srv, ch) {
+    const b = chanButton(srv, ch);
+    const list = ch.voice ? vcList(srv, ch) : null;
+    return list ? [b, list] : [b];
   }
 
   function renderChannels(srv) {
     const nav = $('chanList');
     nav.replaceChildren();
     const loose = srv.channels.filter(c => !c.cat || !srv.cats.some(k => k.id === c.cat));
-    for (const ch of loose) nav.append(chanButton(srv, ch));
+    for (const ch of loose) nav.append(...chanEls(srv, ch));
     for (const k of srv.cats) {
       const key = srv.code + ':' + k.id;
       const closed = S.collapsed.has(key);
@@ -1034,8 +1425,8 @@
       nav.append(head);
       for (const ch of inCat) {
         // A closed category still shows its open channel and any unread ones.
-        if (closed && S.view.ch !== ch.id && !chUnread(srv, ch)) continue;
-        nav.append(chanButton(srv, ch));
+        if (closed && S.view.ch !== ch.id && !chUnread(srv, ch) && !vcUsers(srv, ch.id).length) continue;
+        nav.append(...chanEls(srv, ch));
       }
     }
     if (!srv.channels.length) nav.append(el('p', 'side-hint', srv.ready ? 'No channels you can see.' : 'Connecting…'));
@@ -1091,7 +1482,12 @@
       title.append(el('span', 'hash', '👥'), document.createTextNode(srv.name));
       tags.append(el('span', 'sub', `${srv.members.size} people`));
     } else if (srv) {
-      if (ch) {
+      if (ch && ch.voice) {
+        title.append(el('span', 'hash', '🔊'), document.createTextNode(ch.name));
+        if (ch.private) tags.append(el('span', 'tag', 'Private'));
+        const n = (inCall(srv, ch.id) && S.call.users.length ? S.call.users : vcUsers(srv, ch.id)).length;
+        tags.append(el('span', 'sub vc-count', `${n} of ${VC_SIZE} in the call`));
+      } else if (ch) {
         title.append(el('span', 'hash', ch.readonly ? '📢' : '#'), document.createTextNode(ch.name));
         if (ch.private) tags.append(el('span', 'tag', 'Private'));
         if (ch.slow) tags.append(el('span', 'tag', `Slow mode ${ch.slow}s`));
@@ -1108,7 +1504,7 @@
       title.textContent = S.view.friends ? 'Friends' : 'Direct messages';
     }
     $('chanToolsBtn').hidden = !(srv && ch && !isGroup(srv) && can(srv, P.CHANNELS));
-    $('pinsBtn').hidden = !(srv && ch);
+    $('pinsBtn').hidden = !(srv && ch && !ch.voice);
     $('searchBtn').hidden = !srv;
     $('lbBtn').hidden = !srv || isGroup(srv);
     $('membersBtn').hidden = !srv;
@@ -1700,6 +2096,15 @@
         else menuItem(menu, 'Add friend', () => sendTo(S.user, { t: 'friend-req', pid: u.pid }));
       }
       if (srv) menuItem(menu, 'Mention', () => mention(u.name));
+      if (S.call && S.call.users.some(x => x.pid === u.pid)) {
+        const off = S.vcMuted.has(u.pid);
+        menuItem(menu, off ? 'Unmute for me' : 'Mute for me in calls', () => {
+          if (off) S.vcMuted.delete(u.pid); else S.vcMuted.add(u.pid);
+          save('chat-vc-muted', [...S.vcMuted]);
+          if (S.call && S.call.call) S.call.call.applyAudioAll();
+          renderVoice();
+        });
+      }
       menuItem(menu, blocked ? 'Unblock' : 'Block', () => {
         if (blocked) sendTo(S.user, { t: 'unblock', pid: u.pid });
         else if (confirm(`Block ${u.name}? They won't be able to DM you, they're removed from your friends, and your conversation with them is hidden.`)) {
@@ -1715,6 +2120,9 @@
         menuItem(menu, 'Mute 5 minutes', () => sendTo(srv, { t: 'mute', pid: u.pid, mins: 5, ch }));
         menuItem(menu, 'Mute 1 hour', () => sendTo(srv, { t: 'mute', pid: u.pid, mins: 60, ch }));
         menuItem(menu, 'Unmute', () => sendTo(srv, { t: 'unmute', pid: u.pid, ch }));
+        if (!isGroup(srv) && Object.values(srv.vc).some(list => list.some(x => x.pid === u.pid))) {
+          menuItem(menu, 'Disconnect from voice', () => sendTo(srv, { t: 'vc-kick', pid: u.pid, ch }));
+        }
         if (isGroup(srv)) {
           menuItem(menu, 'Remove from group', () => { if (confirm(`Remove ${u.name} from the group?`)) sendTo(srv, { t: 'kick', pid: u.pid, ch }); }, 'danger');
         } else {
@@ -1852,8 +2260,9 @@
     clearTimeout(slowTimer);
     const srv = cur(), ch = curChannel();
     const dm = S.view.kind === 'home' && S.view.dm;
-    $('composer').hidden = !(srv || dm);
-    if (!(srv || dm)) { $('replyBar').hidden = true; return; }
+    const voice = !!(ch && ch.voice);
+    $('composer').hidden = !(srv || dm) || voice;
+    if (!(srv || dm) || voice) { $('replyBar').hidden = true; return; }
     const now = Date.now();
     const connected = srv ? !!(srv.ready && srv.ws && srv.ws.readyState === 1) : !!(S.user.ready && S.user.ws);
     const muted = srv ? srv.muted : S.dmMuted;
@@ -2669,16 +3078,19 @@
     const srv = cur();
     if (!srv || !can(srv, P.CHANNELS)) return;
     editingCh = ch;
-    $('chanDlgTitle').textContent = ch ? `#${ch.name} settings` : 'Create a channel';
+    $('chanDlgTitle').textContent = ch ? `${ch.voice ? '🔊 ' : '#'}${ch.name} settings` : 'Create a channel';
     $('chanName').value = ch ? ch.name : '';
     $('chanMore').hidden = !ch;
+    $('chanType').hidden = !!ch;
+    $('chanForm').querySelector('input[name="chanType"][value="text"]').checked = true;
+    for (const e of $('chanDlg').querySelectorAll('.text-only')) e.hidden = !!(ch && ch.voice);
     $('chanOk').textContent = ch ? 'Save' : 'Create';
     fillCats($('chanCat'), ch ? ch.cat : catId);
     if (ch) {
       $('chanReadonly').checked = ch.readonly;
       $('chanPrivate').checked = ch.private;
       $('chanSlow').value = String(ch.slow || 0);
-      $('chanDel').disabled = srv.channels.length <= 1;
+      $('chanDel').disabled = !ch.voice && srv.channels.filter(c => !c.voice).length <= 1;
       const box = $('chanRoles');
       box.replaceChildren();
       if (!srv.roles.length) box.append(el('span', 'sub', 'Make roles in Server settings first.'));
@@ -2705,13 +3117,14 @@
     if (!srv) return;
     const name = $('chanName').value;
     const cat = $('chanCat').value ? +$('chanCat').value : null;
-    if (!editingCh) sendTo(srv, { t: 'chan-new', name, cat });
+    const voice = $('chanForm').querySelector('input[name="chanType"]:checked').value === 'voice';
+    if (!editingCh) sendTo(srv, { t: 'chan-new', name, cat, voice });
     else {
       const ch = editingCh;
       const roles = [...$('chanRoles').querySelectorAll('.chip.on')].map(c => +c.dataset.role);
-      sendTo(srv, { t: 'chan-edit', ch: ch.id, name, readonly: $('chanReadonly').checked, cat, private: $('chanPrivate').checked, roles });
+      sendTo(srv, { t: 'chan-edit', ch: ch.id, name, readonly: !ch.voice && $('chanReadonly').checked, cat, private: $('chanPrivate').checked, roles });
       const slow = +$('chanSlow').value;
-      if (slow !== (ch.slow || 0)) sendTo(srv, { t: 'slow', ch: ch.id, secs: slow });
+      if (!ch.voice && slow !== (ch.slow || 0)) sendTo(srv, { t: 'slow', ch: ch.id, secs: slow });
     }
     $('chanDlg').close();
   });
@@ -2721,7 +3134,8 @@
     if (editingCh && confirm(`Delete every message in #${editingCh.name}?`)) { sendTo(cur(), { t: 'clear', ch: editingCh.id }); $('chanDlg').close(); }
   });
   $('chanDel').addEventListener('click', () => {
-    if (editingCh && confirm(`Delete #${editingCh.name} and all its messages?`)) { sendTo(cur(), { t: 'chan-del', ch: editingCh.id }); $('chanDlg').close(); }
+    const what = editingCh && (editingCh.voice ? `the voice channel ${editingCh.name}? Anyone in the call is disconnected.` : `#${editingCh.name} and all its messages?`);
+    if (editingCh && confirm(`Delete ${what}`)) { sendTo(cur(), { t: 'chan-del', ch: editingCh.id }); $('chanDlg').close(); }
   });
   $('addChanBtn').addEventListener('click', () => openChannel(null));
   $('chanToolsBtn').addEventListener('click', () => { const ch = curChannel(); if (ch) openChannel(ch); });
@@ -2938,6 +3352,13 @@
     const atog = $('modAskToggle');
     atog.textContent = st.ask ? 'Turn Chatbot off' : 'Turn Chatbot on';
     atog.onclick = () => refreshMod('ask', { on: !st.ask });
+    $('modVoiceState').textContent = st.voice ? 'on' : 'off';
+    $('modVoiceNote').textContent = !st.voiceReady
+      ? "Not set up: calls need the TURN_KEY_ID and TURN_KEY_API_TOKEN secrets (see counter/README.md)."
+      : 'Turning them off ends every call. Calls go through a relay, so nobody sees anyone\'s IP address.';
+    const vtog = $('modVoiceToggle');
+    vtog.textContent = st.voice ? 'Turn calls off' : 'Turn calls on';
+    vtog.onclick = () => refreshMod('voice', { on: !st.voice });
 
     const srvName = code => { const s = st.servers.find(x => x.code === code); return s ? s.name : code; };
     renderFeedback(st.feedback);

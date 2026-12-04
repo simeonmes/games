@@ -19,6 +19,11 @@
 //   POST /chat/spokes   {"key"}                            Spokesperson panel: the server list
 //                                                          (needs CHAT_SPOKES_KEY)
 //
+// Voice and video calls happen in voice channels (see "voice channels" in ChatServer). The call's
+// sound and pictures go between the browsers through a TURN relay, never through this Worker; the
+// server only keeps track of who is in which voice channel and passes on the short setup messages
+// (WebRTC "signaling") that let the browsers find each other.
+//
 // ChatHub (one object): the list of servers, site-wide bans, reports, the on/off switches.
 // ChatServer (one per server or group DM): channels, messages, members, roles, everything inside.
 // ChatUser (one per person): profile, server list, friends, DMs, blocks, best game scores.
@@ -82,6 +87,18 @@ const GAMES = new Set(['rocket-league', 'brawl-arena', 'mount-veil', 'skyward', 
 // Leaderboards the chat page can fill in from the games' own saves.
 const BOARDS = new Set(['krillion', 'skyward', 'idleminer', 'mountveil']);
 const INVITE_RE = /^(squint|krillion):\d{6}$/;
+// Voice channels. Everyone in a call connects straight to everyone else (a "mesh"), so each person
+// sends their sound and camera once per other person: past about 6 people that's too much upload.
+const VC_SIZE = 6;                   // people per voice channel
+const SIG_MAX = 16000;               // characters per signaling message (call offers are long)
+const SIG_N = 400, SIG_MS = 10000;   // signaling and voice-state messages per tab per 10 s
+// TURN: Cloudflare Realtime relays the calls, so people never learn each other's IP address
+// (the chat promises that). Needs the TURN_KEY_ID and TURN_KEY_API_TOKEN secrets; see README.
+const TURN_URL = id => `https://rtc.live.cloudflare.com/v1/turn/keys/${id}/credentials/generate-ice-servers`;
+const TURN_TTL = 6 * 3600;           // seconds a set of TURN credentials works for
+const TURN_REUSE_MS = 3600e3;        // hand the same set out for up to an hour
+// Only with VOICE_DIRECT=1 (local testing): no relay, browsers connect directly and see each other's IP.
+const STUN = [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }];
 const BOT = { pid: '000000000000', name: 'Chatbot', color: '#9be7ff', avatar: '🤖', role: 'bot' };
 
 // /ask: Chatbot answers questions with Claude Haiku, through the Anthropic API, when the
@@ -188,6 +205,9 @@ function sniff(b) {
 const randomHex = bytes => Array.from(crypto.getRandomValues(new Uint8Array(bytes)), b => b.toString(16).padStart(2, '0')).join('');
 const randInt = n => crypto.getRandomValues(new Uint32Array(1))[0] % n;
 
+// Whether calls can work: they need a TURN key, or VOICE_DIRECT=1 for local testing.
+const voiceReady = env => !!(env.TURN_KEY_ID && env.TURN_KEY_API_TOKEN) || env.VOICE_DIRECT === '1';
+
 async function readJson(req) {
   try { return JSON.parse(await req.text()) || {}; } catch (e) { return {}; }
 }
@@ -284,8 +304,8 @@ class Base extends DurableObject {
     try { ws.close(1000, 'bye'); } catch (e) {}
     this.gone(a);
   }
-  parse(ws, raw) {
-    if (typeof raw !== 'string' || raw.length > 3000) return null;
+  parse(ws, raw, max = 3000) {
+    if (typeof raw !== 'string' || raw.length > max) return null;
     let m;
     try { m = JSON.parse(raw); } catch (e) { return null; }
     if (!m || typeof m !== 'object') return null;
@@ -330,6 +350,7 @@ export async function handleChat(req, env, url, cors, originOk) {
     headers.set('X-Chat-Ip', ip);
     headers.set('X-Chat-Admin', admin ? '1' : spokes ? 'spokes' : '0');
     headers.set('X-Chat-Images', admin || gate.images ? '1' : '0');
+    headers.set('X-Chat-Voice', admin || gate.voice ? '1' : '0');
     if (kind === 'play') headers.set('X-Chat-Play', url.searchParams.get('game'));
     if (kind !== 'srv') return userStub(env, pid).fetch(new Request(url.toString(), { headers }));
 
@@ -433,6 +454,7 @@ export class ChatHub extends Base {
   enabled() { return this.flag('enabled'); }
   imagesOn() { return this.flag('images'); }
   askOn() { return this.flag('ask'); }
+  voiceOn() { return this.flag('voice'); }
 
   // /ask limits live here, in the one object every server shares, so the daily cap is site-wide.
   // A server calls askTicket before asking the AI, and askRefund if the AI didn't answer.
@@ -464,7 +486,7 @@ export class ChatHub extends Base {
       if (this.banned(ip, pid)) return { ok: false, reason: 'banned' };
     }
     if (code && !this.exists(code)) return { ok: false, reason: 'noroom' };
-    return { ok: true, images: this.imagesOn() };
+    return { ok: true, images: this.imagesOn(), voice: this.voiceOn() };
   }
 
   report(srv, msg, m) {
@@ -556,6 +578,8 @@ export class ChatHub extends Base {
       enabled: this.enabled(),
       images: this.imagesOn(),
       ask: this.askOn(),
+      voice: this.voiceOn(),
+      voiceReady: voiceReady(this.env),
       asks: this.asksToday(),
       askMax: ASK_PER_DAY,
       reports: this.rows('SELECT rid, srv, msg, ch, kind, body, name, pid, n, ts FROM reports2 ORDER BY ts DESC LIMIT 100'),
@@ -583,6 +607,9 @@ export class ChatHub extends Base {
       this.sql.exec("INSERT OR REPLACE INTO kv VALUES ('images', ?)", a.on ? '1' : '0');
     } else if (action === 'ask') {
       this.sql.exec("INSERT OR REPLACE INTO kv VALUES ('ask', ?)", a.on ? '1' : '0');
+    } else if (action === 'voice') {
+      this.sql.exec("INSERT OR REPLACE INTO kv VALUES ('voice', ?)", a.on ? '1' : '0');
+      await this.everyServer(s => s.voiceSwitch(!!a.on));
     } else if (action === 'delmsg' && report) {
       if (report.msg != null && this.exists(report.srv)) await srvStub(this.env, report.srv).adminDelete(report.msg);
       this.sql.exec('DELETE FROM reports2 WHERE rid = ?', report.rid);
@@ -638,6 +665,7 @@ export class ChatServer extends Base {
     `);
     this.addColumn('channels', 'cat', 'INTEGER');
     this.addColumn('channels', 'private', 'INTEGER NOT NULL DEFAULT 0');
+    this.addColumn('channels', 'voice', 'INTEGER NOT NULL DEFAULT 0');
     // Servers made before custom roles had a fixed "mod" role; turn it into a real role.
     if (this.rows("SELECT 1 FROM members WHERE role = 'mod' LIMIT 1").length) {
       let r = this.rows("SELECT id FROM roles WHERE name = 'Mod'")[0];
@@ -701,18 +729,24 @@ export class ChatServer extends Base {
     return allowed.some(r => mine.includes(r));
   }
   allChannels() {
-    return this.rows(`SELECT c.id, c.name, c.readonly, c.slow, c.cat, c.private, c.pos, (SELECT MAX(id) FROM msgs WHERE ch = c.id) AS last FROM channels c ORDER BY c.pos, c.id`);
+    return this.rows(`SELECT c.id, c.name, c.readonly, c.slow, c.cat, c.private, c.voice, c.pos, (SELECT MAX(id) FROM msgs WHERE ch = c.id) AS last FROM channels c ORDER BY c.pos, c.id`);
+  }
+  // The first text channel, for join messages and notes from the mods.
+  firstText(a) {
+    const list = a ? this.channels(a) : this.allChannels();
+    return list.find(c => !c.voice) || null;
   }
   channels(a) {
     const roles = this.rolesOf(a.pid), chRoles = this.chanRoles();
     return this.allChannels().filter(c => this.canSee(a, c, roles, chRoles))
-      .map(c => ({ id: c.id, name: c.name, readonly: !!c.readonly, slow: c.slow, cat: c.cat, private: !!c.private, roles: chRoles.get(c.id) || [], last: c.last || 0 }));
+      .map(c => ({ id: c.id, name: c.name, readonly: !!c.readonly, slow: c.slow, cat: c.cat, private: !!c.private, voice: !!c.voice, roles: chRoles.get(c.id) || [], last: c.last || 0 }));
   }
   cats() { return this.rows('SELECT id, name, pos FROM cats ORDER BY pos, id'); }
   // Everyone gets their own list, because private channels differ from person to person.
   sendChannels() {
     const cats = this.cats();
     for (const ws of this.sockets()) this.send(ws, { t: 'channels', channels: this.channels(ws.deserializeAttachment()), cats });
+    this.pruneVoice();
   }
   // Sends something about one channel only to the people who can see it.
   broadcastCh(chId, msg, except) {
@@ -855,6 +889,7 @@ export class ChatServer extends Base {
     this.set('code', code); this.set('name', name); this.set('icon', icon); this.set('owner', prof.pid);
     this.set('kind', 'server'); this.set('created', now); this.set('active', now);
     this.sql.exec("INSERT INTO channels (name, pos) VALUES ('general', 0)");
+    this.sql.exec("INSERT INTO channels (name, pos, voice) VALUES ('lounge', 1, 1)");
     this.sql.exec('INSERT INTO members VALUES (?, ?, ?, ?, ?, ?, NULL)', prof.pid, prof.name, prof.color, prof.avatar, 'owner', now);
     this.savePresence(prof.pid, prof);
     this.schedule();
@@ -978,7 +1013,7 @@ export class ChatServer extends Base {
     if (!ws) return json({ error: 'offline' }, 403);
     const a = ws.deserializeAttachment();
     const ch = this.channel(+url.searchParams.get('ch'));
-    if (!ch || !this.canSee(a, ch)) return json({ error: 'nochan' }, 404);
+    if (!ch || ch.voice || !this.canSee(a, ch)) return json({ error: 'nochan' }, 404);
     if (ch.readonly && !this.staff(a)) return json({ error: 'readonly' }, 403);
     const now = Date.now();
     const muted = this.blockedUntil(pid, 'mute');
@@ -1088,7 +1123,7 @@ export class ChatServer extends Base {
     this.ctx.acceptWebSocket(server);
     const role = admin ? 'admin' : member ? member.role : 'spokes';
     const me = { pid, name: prof.name, color: prof.color, avatar: prof.avatar, role };
-    const a = { ...me, ip, member: !!member, last: 0 };
+    const a = { ...me, ip, member: !!member, last: 0, vc: 0 };
     server.serializeAttachment(a);
 
     const reads = {};
@@ -1104,12 +1139,14 @@ export class ChatServer extends Base {
       reads,
       images: !this.isGroup() && req.headers.get('X-Chat-Images') !== '0',
       muted: this.blockedUntil(pid, 'mute'),
-      trivia: this.get('tend') ? +this.get('tch') : null
+      trivia: this.get('tend') ? +this.get('tch') : null,
+      voice: !this.isGroup() && req.headers.get('X-Chat-Voice') !== '0',
+      vc: this.voiceMap(a)
     });
 
     if (joined) {
       this.broadcast({ t: 'member', u: this.pubMember(member, true) }, server);
-      const first = this.channels(a)[0];
+      const first = this.firstText(a);
       if (first) this.post({ ...me, role: '' }, first.id, 'join', '', null, Date.now());
     } else if (member) {
       this.broadcast({ t: 'member', u: this.pubMember(member, true) }, server);
@@ -1122,10 +1159,12 @@ export class ChatServer extends Base {
   }
 
   async webSocketMessage(ws, raw) {
-    const p = this.parse(ws, raw);
-    if (!p) return;
+    // Call offers can be longer than chat messages; everything else keeps the usual limit.
+    const p = this.parse(ws, raw, SIG_MAX);
+    if (!p || (raw.length > 3000 && p.m.t !== 'vc-sig')) return;
     const { m, a } = p;
     const notice = (key, extra) => this.send(ws, { t: 'notice', key, ...extra });
+    if (m.t && m.t.startsWith('vc-') && m.t !== 'vc-kick') return this.voiceMessage(ws, a, m, notice);
     const owner = a.role === 'owner' || a.role === 'admin';
     const group = this.isGroup();
     const ch = Number.isInteger(+m.ch) ? this.channel(+m.ch) : null;
@@ -1138,7 +1177,7 @@ export class ChatServer extends Base {
         return this.say(ws, a, m);
 
       case 'poll':
-        if (!seeCh) return;
+        if (!seeCh || ch.voice) return;
         return this.makePoll(ws, a, ch, m.q, m.opts);
 
       case 'edit': {
@@ -1305,7 +1344,7 @@ export class ChatServer extends Base {
           if (n.error) return notice('channame', { detail: n.error });
           const cat = Number.isInteger(+m.cat) && this.rows('SELECT 1 FROM cats WHERE id = ?', +m.cat).length ? +m.cat : null;
           const pos = this.rows('SELECT COALESCE(MAX(pos), 0) + 1 AS p FROM channels')[0].p;
-          const row = this.rows('INSERT INTO channels (name, pos, cat) VALUES (?, ?, ?) RETURNING id', n.name, pos, cat)[0];
+          const row = this.rows('INSERT INTO channels (name, pos, cat, voice) VALUES (?, ?, ?, ?) RETURNING id', n.name, pos, cat, m.voice ? 1 : 0)[0];
           this.sendChannels();
           return this.send(ws, { t: 'chan-made', ch: row.id });
         }
@@ -1342,8 +1381,10 @@ export class ChatServer extends Base {
           return this.sendChannels();
         }
         case 'chan-del':
-          if (!chans || !ch || this.rows('SELECT COUNT(*) AS n FROM channels')[0].n <= 1) return;
+          // A server always keeps at least one text channel.
+          if (!chans || !ch || (!ch.voice && this.rows('SELECT COUNT(*) AS n FROM channels WHERE voice = 0')[0].n <= 1)) return;
           if (+this.get('tch') === ch.id) this.endTrivia(false);
+          for (const s of this.voiceSockets(ch.id)) this.vcDrop(s, 'gone', false);
           this.deleteMsgs(this.rows('SELECT id FROM msgs WHERE ch = ?', ch.id).map(r => r.id));
           this.sql.exec('DELETE FROM channels WHERE id = ?', ch.id);
           this.sql.exec('DELETE FROM reads WHERE ch = ?', ch.id);
@@ -1429,18 +1470,25 @@ export class ChatServer extends Base {
       || this.rows('SELECT name, role, ip FROM msgs WHERE pid = ? ORDER BY id DESC LIMIT 1', target)[0];
     if (!info) return;
     if (this.levelOf(a.pid) <= this.levelOf(target)) return;
-    const say = text => { const c = ch || this.allChannels()[0]; if (c) this.sys(c.id, text); };
+    const say = text => { const c = ch && !ch.voice ? ch : this.firstText(); if (c) this.sys(c.id, text); };
     const canMembers = group ? owner : this.can(a, P.MEMBERS);
 
     if (m.t === 'mute' && canMembers) {
       const mins = Math.max(1, Math.min(1440, Math.round(+m.mins || 5)));
       const until = this.block(target, 'mute', mins, info.name);
       for (const s of theirs) this.send(s, { t: 'muted', until });
+      this.voiceRefresh(target);
       say(`${info.name} was muted for ${mins >= 60 ? Math.round(mins / 60) + ' hour' + (mins >= 120 ? 's' : '') : mins + ' min'}.`);
     } else if (m.t === 'unmute' && canMembers) {
       this.sql.exec("DELETE FROM blocks WHERE pid = ? AND kind = 'mute'", target);
       for (const s of theirs) this.send(s, { t: 'muted', until: 0 });
+      this.voiceRefresh(target);
       say(`${info.name} can talk again.`);
+    } else if (m.t === 'vc-kick' && canMembers) {
+      const inVoice = theirs.filter(s => s.deserializeAttachment().vc);
+      if (!inVoice.length) return;
+      for (const s of inVoice) this.vcDrop(s, 'kicked');
+      say(`${info.name} was disconnected from voice.`);
     } else if (m.t === 'kick' && canMembers) {
       const until = group ? 0 : this.block(target, 'kick', KICK_MIN, info.name);
       for (const s of theirs) this.shut(s, 'kicked', { until });
@@ -1544,6 +1592,7 @@ export class ChatServer extends Base {
         const t = s.deserializeAttachment();
         if (t.pid === target) this.send(s, { t: 'channels', channels: this.channels(t), cats: this.cats() });
       }
+      this.pruneVoice();
     }
   }
 
@@ -1710,6 +1759,163 @@ export class ChatServer extends Base {
     return { answer: '', refused: false };
   }
 
+  // ---- voice channels ----
+  //
+  // Who is in a call lives on each connection (its attachment: vc = the voice channel, sid = an id
+  // for this tab in the call, and whether its mic, camera and screen share are on), so it lasts
+  // while the object sleeps between messages, and ends by itself when the tab closes.
+  //
+  // How a call starts: the newcomer gets the list of tabs already in the channel and sends each an
+  // "offer" through vc-sig; each answers through vc-sig too, then the browsers swap network routes
+  // ("ICE candidates") the same way until they're connected. From then on the sound and video go
+  // through the TURN relay, and this server only hears about mute and camera changes (vc-state).
+
+  voiceSockets(chId) { return this.sockets().filter(s => s.deserializeAttachment().vc === chId); }
+
+  voiceUsers(chId) {
+    return this.voiceSockets(chId).map(s => {
+      const t = s.deserializeAttachment();
+      // sm: muted by the server's mods until then. Everyone's page keeps them silent until it passes.
+      return { sid: t.sid, pid: t.pid, name: t.name, color: t.color, avatar: t.avatar, mic: !!t.mic, cam: !!t.cam, scr: !!t.scr, deaf: !!t.deaf, sm: this.blockedUntil(t.pid, 'mute') };
+    });
+  }
+
+  // Who is in each voice channel this person can see.
+  voiceMap(a) {
+    const out = {};
+    for (const c of this.channels(a)) if (c.voice) { const u = this.voiceUsers(c.id); if (u.length) out[c.id] = u; }
+    return out;
+  }
+
+  sendVoice(chId) {
+    if (this.channel(chId)) this.broadcastCh(chId, { t: 'vc', ch: chId, users: this.voiceUsers(chId) });
+  }
+
+  // Takes one tab out of its call and tells it why.
+  vcDrop(ws, reason, announce = true) {
+    const a = ws.deserializeAttachment();
+    if (!a || !a.vc) return;
+    const ch = a.vc;
+    a.vc = 0; a.mic = a.cam = a.scr = a.deaf = false;
+    ws.serializeAttachment(a);
+    this.send(ws, { t: 'vc-end', ch, reason });
+    if (announce) this.sendVoice(ch);
+  }
+
+  // Someone was muted or unmuted: show it on their tile.
+  voiceRefresh(pid) {
+    const chans = new Set(this.sockets().map(s => s.deserializeAttachment()).filter(t => t.pid === pid && t.vc).map(t => t.vc));
+    for (const c of chans) this.sendVoice(c);
+  }
+
+  // After channel or role changes: nobody stays in a voice channel they can no longer see.
+  pruneVoice() {
+    const roles = new Map(), chRoles = this.chanRoles();
+    const touched = new Set();
+    for (const s of this.sockets()) {
+      const t = s.deserializeAttachment();
+      if (!t.vc) continue;
+      const ch = this.channel(t.vc);
+      if (!roles.has(t.pid)) roles.set(t.pid, this.rolesOf(t.pid));
+      if (ch && ch.voice && this.canSee(t, ch, roles.get(t.pid), chRoles)) continue;
+      this.vcDrop(s, 'gone', false);
+      touched.add(t.vc);
+    }
+    for (const c of touched) this.sendVoice(c);
+  }
+
+  // The site's mods turned calls on or off everywhere.
+  voiceSwitch(on) {
+    if (!on) for (const s of this.sockets()) this.vcDrop(s, 'off', false);
+    for (const c of this.allChannels()) if (c.voice) this.sendVoice(c.id);
+    if (!this.isGroup()) this.broadcast({ t: 'voice', on });
+  }
+
+  // The relay addresses and passwords browsers need for a call, or null if calls can't work.
+  // A failed TURN request gives null too, rather than falling back to direct connections.
+  async iceServers() {
+    const env = this.env;
+    if (env.TURN_KEY_ID && env.TURN_KEY_API_TOKEN) {
+      if (this.turn && Date.now() < this.turn.until) return this.turn.cfg;
+      try {
+        const r = await fetch(TURN_URL(env.TURN_KEY_ID), {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${env.TURN_KEY_API_TOKEN}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ttl: TURN_TTL })
+        });
+        if (!r.ok) throw new Error('status ' + r.status);
+        const j = await r.json();
+        // Browsers refuse port 53, so those addresses are dropped.
+        const list = [].concat(j.iceServers || [])
+          .map(x => ({ ...x, urls: [].concat(x.urls || []).filter(u => typeof u === 'string' && !/:53(\?|$)/.test(u)) }))
+          .filter(x => x.urls.length);
+        if (!list.length) throw new Error('no servers');
+        this.turn = { cfg: { ice: list, relay: true }, until: Date.now() + TURN_REUSE_MS };
+        return this.turn.cfg;
+      } catch (e) {
+        console.log('turn failed', String(e && e.message || e));
+        return null;
+      }
+    }
+    if (env.VOICE_DIRECT === '1') return { ice: STUN, relay: false };
+    return null;
+  }
+
+  async voiceMessage(ws, a, m, notice) {
+    const now = Date.now();
+    // One shared budget for signaling and state changes, so a broken page can't flood the call.
+    const spend = () => {
+      if (now - (a.sigStart || 0) > SIG_MS) { a.sigStart = now; a.sigN = 0; }
+      if (++a.sigN > SIG_N) return false;
+      ws.serializeAttachment(a);
+      return true;
+    };
+
+    if (m.t === 'vc-join') {
+      if (this.isGroup()) return;
+      const ch = this.channel(+m.ch);
+      if (!ch || !ch.voice || !this.canSee(a, ch)) return;
+      if (!a.member && a.role !== 'admin') return notice('vcmember');
+      const hub = hubStub(this.env);
+      if (a.role !== 'admin' && !(await hub.voiceOn())) return notice('vcoff');
+      const cfg = await this.iceServers();
+      if (!cfg) return notice('vcsetup');
+      // Other messages may have come in while waiting, so look again before changing anything.
+      a = ws.deserializeAttachment();
+      if (!a || !this.channel(ch.id)) return;
+      // Your own other tabs don't count: joining here takes them out of the call (below).
+      const others = this.voiceSockets(ch.id).filter(s => s.deserializeAttachment().pid !== a.pid);
+      if (others.length >= VC_SIZE && a.role !== 'admin') return notice('vcfull', { n: VC_SIZE });
+      // One tab per person in voice: joining from here ends the call in your other tabs.
+      for (const s of this.sockets(ws)) if (s.deserializeAttachment().pid === a.pid) this.vcDrop(s, 'moved');
+      const old = a.vc;
+      Object.assign(a, { vc: ch.id, sid: randomHex(6), mic: !!m.mic, cam: false, scr: false, deaf: false });
+      ws.serializeAttachment(a);
+      if (old && old !== ch.id) this.sendVoice(old);
+      this.send(ws, { t: 'vc-joined', ch: ch.id, sid: a.sid, peers: others.map(s => s.deserializeAttachment().sid), ice: cfg.ice, relay: cfg.relay });
+      return this.sendVoice(ch.id);
+    }
+
+    if (!a.vc) return;
+
+    // Names the channel, so a leave meant for an earlier call can't end a newer one.
+    if (m.t === 'vc-leave') return m.ch == null || +m.ch === a.vc ? this.vcDrop(ws, 'left') : undefined;
+
+    if (m.t === 'vc-state') {
+      if (!spend()) return;
+      Object.assign(a, { mic: !!m.mic, cam: !!m.cam, scr: !!m.scr, deaf: !!m.deaf });
+      ws.serializeAttachment(a);
+      return this.sendVoice(a.vc);
+    }
+
+    // Passed on, unread, to one other tab in the same call.
+    if (m.t === 'vc-sig') {
+      if (!spend() || typeof m.to !== 'string' || !m.data || typeof m.data !== 'object') return;
+      const to = this.voiceSockets(a.vc).find(s => s.deserializeAttachment().sid === m.to);
+      if (to) this.send(to, { t: 'vc-sig', from: a.sid, data: m.data });
+    }
+  }
+
   clearTrivia() { for (const k of ['tq', 'tch', 'tby', 'tend']) this.sql.exec('DELETE FROM meta WHERE k = ?', k); }
 
   endTrivia(reveal) {
@@ -1727,7 +1933,7 @@ export class ChatServer extends Base {
     const notice = (key, extra) => this.send(ws, { t: 'notice', key, ...extra });
     if (!a.member && a.role !== 'admin' && a.role !== 'spokes') return;
     const ch = this.channel(+m.ch);
-    if (!ch || !this.canSee(a, ch)) return;
+    if (!ch || ch.voice || !this.canSee(a, ch)) return;
     const staff = this.staff(a);
     if (ch.readonly && !staff) return notice('readonly');
     const muted = this.blockedUntil(a.pid, 'mute');
@@ -1801,6 +2007,7 @@ export class ChatServer extends Base {
   // After a connection ends: tell everyone if that person has no other tab open here.
   gone(a) {
     if (!a || !this.code()) return;
+    if (a.vc) this.sendVoice(a.vc);
     if (!this.onlinePids().has(a.pid)) {
       if (this.member(a.pid)) this.broadcast({ t: 'presence', pid: a.pid, online: false });
       else this.broadcast({ t: 'gone', pid: a.pid });
