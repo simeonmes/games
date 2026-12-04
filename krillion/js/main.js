@@ -5,7 +5,6 @@
 // of air. Noillirk flips the goal: common answers score highest. A guess that isn't in the bank costs three seconds; PASS skips a prompt.
 
 const ROUND_SECS = 25;
-const WRONG_COST = 3;
 const COUNTDOWN = 3;
 const CLASSIC_COUNT = 7;
 const TANKS = 3;
@@ -246,7 +245,6 @@ function guess(raw) {
   if (hit) return endRound(hit, typed, "hit");
   r.tried.add(k);
   Misses.add(r.text, typed);
-  r.endsAt -= WRONG_COST * 1000;
   Sound.play("wrong");
   feedback(`"${typed}" was not accepted`, "bad");
   input.classList.remove("shake"); void input.offsetWidth; input.classList.add("shake");
@@ -591,7 +589,7 @@ function howTo() {
     <h2>${mode === "noillirk" ? "How to play Noillirk" : "How to dive"}</h2>
     <ol>
       <li>Each prompt asks you to name something, like <i>"Name a cheese."</i></li>
-      <li>You get <b>${ROUND_SECS} seconds</b> and one answer that counts. An answer that isn't in the bank costs <b>${WRONG_COST}s</b>; try again. Answers the bank doesn't know are saved anonymously, so the good ones can be added.</li>
+      <li>You get <b>${ROUND_SECS} seconds</b> and one answer that counts. An answer that isn't in the bank doesn't count, so try again. Answers the bank doesn't know are saved anonymously, so the good ones can be added.</li>
       <li><b>${mode === "noillirk" ? "Common answers score more" : "Rarer answers score more"}</b>, and every point sinks you <b>${METRES_PER_PT}m</b> deeper.</li>
       <li>Stuck? <b>Pass</b> skips the prompt for 0 points.</li>
     </ol>
