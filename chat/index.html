@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#070a16">
 <title>Chat</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>💬</text></svg>">
-<link rel="stylesheet" href="style.css?v=5">
+<link rel="stylesheet" href="style.css?v=6">
 </head>
 <body>
 <div id="app">
@@ -27,7 +27,7 @@
     </header>
     <div id="sideBody">
       <div id="chanWrap">
-        <div class="side-label"><span>Text channels</span><button id="addChanBtn" class="mini" title="Create a channel" hidden>＋</button></div>
+        <div class="side-label"><span>Channels</span><button id="addChanBtn" class="mini" title="Create a channel" hidden>＋</button></div>
         <nav id="chanList" aria-label="Channels"></nav>
       </div>
       <div id="dmWrap" hidden>
@@ -35,6 +35,20 @@
         <div class="side-label"><span>Direct messages</span><button id="newGroupBtn" class="mini" title="New group DM">＋</button></div>
         <nav id="dmList" aria-label="Direct messages"></nav>
         <p class="side-hint" id="dmHint">You can message your friends and anyone who's in a server with you. Click their name to start.</p>
+      </div>
+    </div>
+    <!-- Shown while you're in a call, wherever you are in chat -->
+    <div id="voicePanel" hidden>
+      <button type="button" id="vpInfo" title="Open the call">
+        <span id="vpState">Voice connected</span>
+        <span id="vpWhere" class="sub"></span>
+      </button>
+      <div class="vbtns">
+        <button type="button" class="vbtn" data-vc="mic" title="Mute your microphone">🎙️</button>
+        <button type="button" class="vbtn" data-vc="deaf" title="Deafen: hear nobody">🎧</button>
+        <button type="button" class="vbtn" data-vc="cam" title="Turn your camera on">📷</button>
+        <button type="button" class="vbtn" data-vc="scr" title="Share your screen">🖥️</button>
+        <button type="button" class="vbtn leave" data-vc="leave" title="Leave the call">📞</button>
       </div>
     </div>
     <footer id="mePanel">
@@ -87,6 +101,19 @@
       <p class="sub">Send friend requests from someone's name in a server. Friends can DM you and be added to group DMs.</p>
       <div id="reqList"></div>
       <div id="friendList"></div>
+    </section>
+
+    <!-- A voice channel: everyone's camera or picture, and the call buttons -->
+    <section id="callView" hidden>
+      <div id="callGrid"></div>
+      <div id="callJoin" hidden></div>
+      <div id="callBar" class="vbtns big" hidden>
+        <button type="button" class="vbtn" data-vc="mic" title="Mute your microphone">🎙️</button>
+        <button type="button" class="vbtn" data-vc="deaf" title="Deafen: hear nobody">🎧</button>
+        <button type="button" class="vbtn" data-vc="cam" title="Turn your camera on">📷</button>
+        <button type="button" class="vbtn" data-vc="scr" title="Share your screen">🖥️</button>
+        <button type="button" class="vbtn leave" data-vc="leave" title="Leave the call">📞</button>
+      </div>
     </section>
 
     <section id="log" aria-live="polite" aria-label="Messages"></section>
@@ -262,16 +289,20 @@
 <dialog id="chanDlg">
   <form id="chanForm">
     <h2 id="chanDlgTitle">Channel settings</h2>
+    <div id="chanType" class="chan-type">
+      <label class="check"><input type="radio" name="chanType" value="text" checked> <b>#</b> Text: messages, images and polls</label>
+      <label class="check"><input type="radio" name="chanType" value="voice"> 🔊 Voice: talk, camera and screen share (up to 6 people)</label>
+    </div>
     <label for="chanName">Name</label>
     <input id="chanName" maxlength="24" autocomplete="off" spellcheck="false">
     <label for="chanCat">Category</label>
     <select id="chanCat"></select>
     <div id="chanMore">
-      <label class="check"><input type="checkbox" id="chanReadonly"> Announcements: only staff can post</label>
+      <label class="check text-only"><input type="checkbox" id="chanReadonly"> Announcements: only staff can post</label>
       <label class="check"><input type="checkbox" id="chanPrivate"> Private: only these roles can see it</label>
       <div id="chanRoles" class="chip-list"></div>
-      <label for="chanSlow">Slow mode</label>
-      <select id="chanSlow">
+      <label for="chanSlow" class="text-only">Slow mode</label>
+      <select id="chanSlow" class="text-only">
         <option value="0">Off</option>
         <option value="5">5 seconds</option>
         <option value="10">10 seconds</option>
@@ -281,7 +312,7 @@
       <div class="row-btns">
         <button type="button" id="chanUp" class="btn ghost">Move up</button>
         <button type="button" id="chanDown" class="btn ghost">Move down</button>
-        <button type="button" id="chanClear" class="btn ghost">Clear messages</button>
+        <button type="button" id="chanClear" class="btn ghost text-only">Clear messages</button>
         <button type="button" id="chanDel" class="btn danger">Delete channel</button>
       </div>
     </div>
@@ -435,6 +466,10 @@
         <div><b>AI Chatbot (/ask) is <span id="modAskState">on</span></b><div class="sub" id="modAskUse"></div></div>
         <button id="modAskToggle" class="btn ghost"></button>
       </div>
+      <div class="mod-row">
+        <div><b>Voice and video calls are <span id="modVoiceState">on</span></b><div class="sub" id="modVoiceNote"></div></div>
+        <button id="modVoiceToggle" class="btn ghost"></button>
+      </div>
     </section>
     <section class="mod-sec">
       <h3>Feedback <span id="modFbCount" class="sub"></span> <button id="modFbClear" class="btn ghost small-btn" hidden>Clear all</button></h3>
@@ -491,7 +526,8 @@
 
 <script src="js/stickers.js?v=1"></script>
 <script src="js/format.js?v=1"></script>
-<script src="js/chat.js?v=5"></script>
+<script src="js/voice.js?v=1"></script>
+<script src="js/chat.js?v=6"></script>
 <script src="../site.js" async></script>
 </body>
 </html>

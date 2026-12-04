@@ -4,7 +4,7 @@ One free Cloudflare Worker runs two things for simeonmes.github.io/games:
 
 - **View counter.** Counts views (including visitors with ad blockers) and how many people
   have the site open right now. Results: https://simeonmes.github.io/games/views/
-- **Chat.** Discord-style servers (joined with a 6-character code), channels and DMs on
+- **Chat.** Discord-style servers (joined with a 6-character code), text and voice channels and DMs on
   https://simeonmes.github.io/games/chat/
 - **Krillion rooms.** Live multiplayer rooms for Krillion: every player's browser connects to
   one Durable Object per room code, which passes messages between the host and the guests.
@@ -42,6 +42,8 @@ Files:
      Use something nobody could guess (20+ characters).
    - `CHAT_SPOKES_KEY`: a different long password, for a **Spokesperson** (see below). The
      deploy stops if it's missing.
+   - `TURN_KEY_ID` and `TURN_KEY_API_TOKEN` (optional): turn on voice and video calls. See
+     "Voice and video calls" below.
 4. Go to **Actions → Deploy server (views + chat) → Run workflow**. When it finishes, the log
    shows the address, like `https://games-live.<something>.workers.dev`.
 5. In `site.js`, `views/index.html` and `chat/js/chat.js`, replace `YOUR-SUBDOMAIN` with `<something>`.
@@ -76,6 +78,9 @@ The Action redeploys by itself whenever `counter/` changes on `main`.
   a chat profile, so their servers see "🎮 Playing Krillion". It can be turned off in Profile.
 - **Game invites:** Squint and Krillion rooms have a **Share to chat** button. It opens chat in a
   new tab and posts an invite card (with a Join button) wherever the player picks.
+- **Voice channels** (🔊): click one to join its call. People talk, and can turn on their
+  camera or share their screen. Up to 6 people per call. New servers come with a voice channel
+  called `lounge`; staff make more from ＋ (pick "Voice"). See "Voice and video calls" below.
 - **Friends:** send requests from someone's name (you must share a server). Friends can DM you
   even without a shared server, and can be added to **group DMs** (up to 10 people, text,
   stickers and polls; no images).
@@ -102,7 +107,7 @@ The Action redeploys by itself whenever `counter/` changes on `main`.
 
 - On the chat page, click **Mod tools** (bottom left) and enter `CHAT_ADMIN_KEY`.
   The key is kept only until you close the tab. With it you can:
-  - turn the whole chat off and on, and turn images off for everyone,
+  - turn the whole chat off and on, and turn images, Chatbot or voice and video calls off for everyone,
   - see every server, open it without joining (you show up as SITE MOD), clear it or delete it,
   - in any server, do everything an owner can, plus ban people from all of chat,
   - handle reports: delete the message, ban the sender, or dismiss it. Reported DMs show only
@@ -180,6 +185,51 @@ read it before turning Claude on for a site kids use.
 **If answers stop:** the Worker's logs (Cloudflare dashboard → Workers & Pages → games-live → Logs)
 show `claude failed 401` for a wrong key, `429` for too many requests, or a Workers AI error.
 
+## Voice and video calls
+
+Voice channels in servers hold calls: sound, cameras and screen shares, up to 6 people.
+
+**How it works.** The calls use WebRTC, which browsers have built in. Each person's browser
+connects to every other person's in the call (a "mesh"), so the sound and video don't go
+through this Worker at all. The Worker only does two small jobs: it keeps track of who's in
+which voice channel, and it passes on the short setup messages ("signaling") the browsers swap
+to find each other. That code is in `chat.js` under "voice channels"; the browser side is
+`../chat/js/voice.js`. Because everyone sends their camera to everyone, a call stays small
+(`VC_SIZE`).
+
+**Turning calls on (once).** Calls go through a **TURN relay**, Cloudflare Realtime TURN. With
+a relay, people's browsers only ever see the relay's address, never each other's IP address
+(the chat promises never to share those). It also makes calls work on school and office
+networks that block direct connections. Until the relay is set up, calls refuse to start and
+Mod tools says "Not set up".
+
+1. In the Cloudflare dashboard, open **Realtime → TURN Server** (it may be under "Calls" in
+   older dashboards) and create a TURN key. It shows a **Turn Token ID** and an **API Token**.
+2. Add them as GitHub repository secrets `TURN_KEY_ID` and `TURN_KEY_API_TOKEN`.
+3. Run the deploy Action again (Actions → Deploy server → Run workflow). Mod tools should then
+   show voice as ready.
+
+**Cost.** Check Cloudflare's current TURN pricing in its dashboard. When this was written there
+was a monthly free allowance of relay traffic, then a charge per GB. Voice is tiny (about 20 MB an
+hour per person). Cameras use the most: each camera is capped at about 450 kbit/s for each
+other person watching it, so a 4-person call with every camera on relays roughly 2 to 3 GB an
+hour. Screen shares are capped at about 1.2 Mbit/s for each viewer.
+
+**Safety.**
+- Only members of a server can join its calls. Private voice channels work like private text
+  channels, and anyone who loses access is taken out of the call.
+- Muting someone (from their name) also silences them in calls and hides their camera and
+  screen. Server staff with "Manage members" can **Disconnect from voice**.
+- People can **Mute for me** anyone in their call, and people they've blocked are silenced and
+  hidden.
+- Calls aren't recorded and can't be reported like messages, so Mod tools has a switch that
+  turns all calls off at once (it ends every call).
+
+**Testing locally.** Start `wrangler dev` with `--var VOICE_DIRECT:1`. That skips the relay and
+lets the browsers connect directly (fine on your own computer, but they'd see each other's IP
+address, so never set it on the real Worker). `chat/tools/voice-test.cjs` runs a real call
+between headless browsers with a fake microphone and camera.
+
 ## Krillion rooms
 
 `krillion-room.js` holds one `KrillionRoom` object per six-digit room code. The host's browser
@@ -229,6 +279,7 @@ or run `node krillion/tools/browser-verify.cjs`.
 Then open http://127.0.0.1:8080/chat/?server=127.0.0.1:8787 (the `server` setting only works
 on localhost). `chat/tools/` has automated tests: `server-test.mjs` (needs the `ws` package)
 and `browser-test.cjs` (needs Playwright; it serves the page itself, so no http.server needed).
+`voice-test.cjs` tests calls (start wrangler with `--var VOICE_DIRECT:1` for it).
 
 ## Limits
 
